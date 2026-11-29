@@ -443,12 +443,9 @@ def main_loop():
                 take_profit(60)
                 status = 'SECOND_TAKE_PROFIT'
             elif position == 'LONG' and status == 'SECOND_TAKE_PROFIT' and pnl >= 12.0:
-                take_profit(20)
-                status = 'THIRD_TAKE_PROFIT'
-            elif position == 'LONG' and status == 'THIRD_TAKE_PROFIT' and pnl >= 16.0:
-                take_profit(10)
+                take_profit(30)
                 status = None
-                #position = None
+           
 
             # ====== SHORT ======
             elif (position != 'SHORT'
@@ -468,12 +465,9 @@ def main_loop():
                 take_profit(60)
                 status = 'SECOND_TAKE_PROFIT'
             elif position == 'SHORT' and status == 'SECOND_TAKE_PROFIT' and pnl >= 12.0:
-                take_profit(20)
-                status = 'THIRD_TAKE_PROFIT'
-            elif position == 'SHORT' and status == 'THIRD_TAKE_PROFIT' and pnl >= 16.0:
-                take_profit(10)
+                take_profit(30)
                 status = None
-                #position = None
+                
 
             # ====== Вывод состояния ======
             print(f"\n{datetime.now()}")
