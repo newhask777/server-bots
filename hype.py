@@ -394,9 +394,11 @@ def main_loop():
                 macd_cross = "MACD CROSS DOWN"
                 send_telegram_alert_signal(macd_cross)
                 
-            ema_trend_up = df_1h['ema_fast'].iloc[-2] > df_1h['ema_slow'].iloc[-2] # Желтая ниже синей
-            ema_trend_down = df_1h['ema_fast'].iloc[-2] < df_1h['ema_slow'].iloc[-2] # Желтая ниже синей
+            #ema_trend_up = df_1h['ema_fast'].iloc[-2] > df_1h['ema_slow'].iloc[-2] # Желтая ниже синей
+            #ema_trend_down = df_1h['ema_fast'].iloc[-2] < df_1h['ema_slow'].iloc[-2] # Желтая ниже синей
             
+            ema_trend_up   = df_1h['ema_fast'].iloc[-1] > df_1h['ema_slow'].iloc[-1]
+            ema_trend_down = df_1h['ema_fast'].iloc[-1] < df_1h['ema_slow'].iloc[-1]
 
             pnl = get_unrealized_pnl_percentage() or 0.0
 
@@ -426,7 +428,6 @@ def main_loop():
                 status = 'SECOND_TAKE_PROFIT'
             elif position == 'LONG' and status == 'SECOND_TAKE_PROFIT' and pnl >= 12.0:
                 take_profit(0.1)
-                status = None
                
             # ====== SHORT ======
             elif (position != 'SHORT'
@@ -446,7 +447,6 @@ def main_loop():
                 status = 'SECOND_TAKE_PROFIT'
             elif position == 'SHORT' and status == 'SECOND_TAKE_PROFIT' and pnl >= 12.0:
                 take_profit(0.1)
-                status = None
 
             # ====== Вывод состояния ======
             print(f"\n{datetime.now()}")
