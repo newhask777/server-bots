@@ -411,8 +411,8 @@ def main_loop():
                 btc_bull_confirm = btc_ema_bull and st_btc == 'GREEN'
                 btc_bear_confirm = btc_ema_bear and st_btc == 'RED'
                 
-            ema_trend_up   = df_1h['ema_fast'].iloc[-1] > df_1h['ema_slow'].iloc[-1]
-            ema_trend_down = df_1h['ema_fast'].iloc[-1] < df_1h['ema_slow'].iloc[-1]
+            ema_trend_up   = df_1h['ema_fast'].iloc[-2] > df_1h['ema_slow'].iloc[-2]
+            ema_trend_down = df_1h['ema_fast'].iloc[-2] < df_1h['ema_slow'].iloc[-2]
             
 
             pnl = get_unrealized_pnl_percentage() or 0.0
