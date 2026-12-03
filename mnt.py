@@ -44,6 +44,8 @@ stop_loss_pct = -40.0
 
 position = None
 status = None
+entry_price = None          # цена входа (avgPrice с биржи)
+breakeven_active = False    # флаг безубытка после TP1
 
 
 # ---------- Данные ----------
@@ -88,6 +90,35 @@ def get_current_position():
         return None
     except Exception as e:
         print(f"Position check error: {str(e)}")
+        return None
+
+
+def get_position_size():
+    """Возвращает остаточный размер открытой позиции (0 если нет)."""
+    try:
+        response = session.get_positions(category="linear", symbol=symbol)
+        positions = response.get('result', {}).get('list', [])
+        for pos in positions:
+            size = float(pos.get('size', 0))
+            if size > 0:
+                return size
+        return 0.0
+    except Exception as e:
+        print(f"Position size error: {e}")
+        return 0.0
+
+
+def get_entry_price():
+    """Возвращает avgPrice открытой позиции или None."""
+    try:
+        response = session.get_positions(category="linear", symbol=symbol)
+        positions = response.get('result', {}).get('list', [])
+        for pos in positions:
+            if float(pos.get('size', 0)) > 0:
+                return float(pos.get('avgPrice', 0))
+        return None
+    except Exception as e:
+        print(f"Entry price error: {str(e)}")
         return None
 
 
@@ -340,12 +371,30 @@ def send_telegram_alert(df_1h, df_4h, st_1h, macd_state):
         print(f"Telegram send error: {e}")
 
 
+def send_telegram_alert_signal(cross):
+    try:
+        message = (
+            f"📊 *Trade Signal*\n"
+            f"Time: `{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}`\n"
+            f"Symbol: *{symbol}*\n"
+            f"4H MACD state: Cross Signal: `{cross}`\n"
+        )
+        bot.send_message(TELEGRAM_CHAT_ID, message, parse_mode='Markdown')
+    except Exception as e:
+        print(f"Telegram send error: {e}")
+
+
 # ---------- Основной цикл ----------
 def main_loop():
-    global position, status
+    global position, status, entry_price, breakeven_active
 
     position = get_current_position()
     print(f"Initial position: {position}")
+
+    # Если при старте уже есть открытая позиция — подтянем цену входа
+    if position:
+        entry_price = get_entry_price()
+        print(f"Initial entry price: {entry_price}")
 
     while True:
         try:
@@ -369,64 +418,117 @@ def main_loop():
             df_4h = calculate_macd(df_4h)
             macd_state = get_macd_state(df_4h)  # BULL / BEAR
 
-            # Если нужен именно свежий крест MACD на 4H — раскомментируйте:
-            # macd_cross_up_4h, macd_cross_down_4h = check_macd_cross(df_4h)
-            # и в условиях ниже замените macd_state == 'BULL' на macd_cross_up_4h,
-            # macd_state == 'BEAR' на macd_cross_down_4h
-            
-            ema_trend_up   = df_1h['ema_fast'].iloc[-2] > df_1h['ema_slow'].iloc[-2] # Желтая ниже синей
-            ema_trend_down = df_1h['ema_fast'].iloc[-2] < df_1h['ema_slow'].iloc[-2] # Желтая ниже синей
-            
-           # ema_trend_up   = df_1h['ema_fast'].iloc[-2] > df_1h['ema_slow'].iloc[-2]
-            #ema_trend_down = df_1h['ema_fast'].iloc[-2] < df_1h['ema_slow'].iloc[-2]
-            
+            macd_cross_up_4h, macd_cross_down_4h = check_macd_cross(df_4h)
+
+            if macd_cross_up_4h:
+                macd_cross = "MACD CROSS UP"
+                send_telegram_alert_signal(macd_cross)
+            elif macd_cross_down_4h:
+                macd_cross = "MACD CROSS DOWN"
+                send_telegram_alert_signal(macd_cross)
+
+            ema_trend_up   = df_1h['ema_fast'].iloc[-2] > df_1h['ema_slow'].iloc[-2]
+            ema_trend_down = df_1h['ema_fast'].iloc[-2] < df_1h['ema_slow'].iloc[-2]
 
             pnl = get_unrealized_pnl_percentage() or 0.0
+
+            # Подтягиваем цену входа, если позиция открыта, а мы её ещё не знаем
+            if position and entry_price is None:
+                entry_price = get_entry_price()
+
+            # ====== BREAKEVEN STOP (после первого TP) ======
+            # position НЕ трогаем — он умышленно sticky по логике стратегии
+            if breakeven_active and position and entry_price:
+                current_price = df_1h['close'].iloc[-1]
+                hit_be = (
+                    (position == 'LONG'  and current_price <= entry_price) or
+                    (position == 'SHORT' and current_price >= entry_price)
+                )
+                if hit_be:
+                    remaining = get_position_size()
+                    print(f"{datetime.now()} - BREAKEVEN STOP @ {current_price:.5f} "
+                          f"(entry {entry_price:.5f}, remaining {remaining})")
+                    if remaining > 0:
+                        take_profit(remaining)
+                    breakeven_active = False
+                    entry_price      = None
+                    status           = None
+                    send_telegram_alert(df_1h, df_4h, st_1h, macd_state)
+                    time.sleep(5)
+                    continue
 
             # ====== STOP LOSS ======
             if position == 'LONG' and pnl <= stop_loss_pct:
                 stop_loss()
+                breakeven_active = False
+                entry_price      = None
                 send_telegram_alert(df_1h, df_4h, st_1h, macd_state)
             elif position == 'SHORT' and pnl <= stop_loss_pct:
                 stop_loss()
+                breakeven_active = False
+                entry_price      = None
                 send_telegram_alert(df_1h, df_4h, st_1h, macd_state)
 
             # ====== LONG ======
             elif (position != 'LONG'
                   and ema_trend_up
                   and st_1h == 'GREEN'
-                  and macd_state == 'BULL'
-                ):
+                  and macd_state == 'BULL'):
                 close_position('SELL')
                 execute_trade('BUY')
-                status = None
+                status           = None
+                breakeven_active = False
+                entry_price      = get_entry_price()   # может быть None — подтянется на след. итерации
                 send_telegram_alert(df_1h, df_4h, st_1h, macd_state)
 
             elif position == 'LONG' and status is None and pnl >= 4.0:
-                take_profit(40)
-                status = None
-           
+                take_profit(30)
+                status = 'FIRST_TAKE_PROFIT'
+                if entry_price is None:
+                    entry_price = get_entry_price()
+                breakeven_active = True
+            elif position == 'LONG' and status == 'FIRST_TAKE_PROFIT' and pnl >= 8.0:
+                take_profit(7)
+                status = 'SECOND_TAKE_PROFIT'
+            elif position == 'LONG' and status == 'SECOND_TAKE_PROFIT' and pnl >= 12.0:
+                take_profit(3)
+                status           = None
+                breakeven_active = False
+                entry_price      = None
 
             # ====== SHORT ======
             elif (position != 'SHORT'
                   and ema_trend_down
                   and st_1h == 'RED'
-                  and macd_state == 'BEAR'
-                ):
+                  and macd_state == 'BEAR'):
                 close_position('BUY')
                 execute_trade('SELL')
-                status = None
+                status           = None
+                breakeven_active = False
+                entry_price      = get_entry_price()
                 send_telegram_alert(df_1h, df_4h, st_1h, macd_state)
 
             elif position == 'SHORT' and status is None and pnl >= 4.0:
-                take_profit(40)
-                status = None
-           
+                take_profit(30)
+                status = 'FIRST_TAKE_PROFIT'
+                if entry_price is None:
+                    entry_price = get_entry_price()
+                breakeven_active = True
+            elif position == 'SHORT' and status == 'FIRST_TAKE_PROFIT' and pnl >= 8.0:
+                take_profit(7)
+                status = 'SECOND_TAKE_PROFIT'
+            elif position == 'SHORT' and status == 'SECOND_TAKE_PROFIT' and pnl >= 12.0:
+                take_profit(3)
+                status           = None
+                breakeven_active = False
+                entry_price      = None
 
             # ====== Вывод состояния ======
             print(f"\n{datetime.now()}")
             print(f"Symbol: {symbol}")
             print(f"Position: {position}")
+            print(f"Entry price: {entry_price}")
+            print(f"Breakeven active: {breakeven_active}")
             print(f"PnL %: {pnl:.2f}")
             print(f"1H cross_up: {cross_up_1h} | cross_down: {cross_down_1h}")
             print(f"1H EMA{ema_fast}: {df_1h['ema_fast'].iloc[-1]:.5f} | EMA{ema_slow}: {df_1h['ema_slow'].iloc[-1]:.5f}")

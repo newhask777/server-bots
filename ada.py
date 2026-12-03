@@ -41,7 +41,7 @@ st_lookback = 10
 st_multiplier = 3
 
 # Stop loss %
-stop_loss_pct = -40.0
+stop_loss_pct = -30.0
 
 position = None
 status = None
