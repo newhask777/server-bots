@@ -47,6 +47,11 @@ status = None
 entry_price = None          # цена входа (avgPrice с биржи)
 breakeven_active = False    # флаг безубытка после TP1
 
+# --- Анти-вход на "старом" сигнале ---
+prev_long_signal  = False
+prev_short_signal = False
+first_iteration   = True    # на первой итерации только синхронизируемся, без входа
+
 
 # ---------- Данные ----------
 def get_historical_data():
@@ -387,6 +392,7 @@ def send_telegram_alert_signal(cross):
 # ---------- Основной цикл ----------
 def main_loop():
     global position, status, entry_price, breakeven_active
+    global prev_long_signal, prev_short_signal, first_iteration
 
     position = get_current_position()
     print(f"Initial position: {position}")
@@ -395,6 +401,11 @@ def main_loop():
     if position:
         entry_price = get_entry_price()
         print(f"Initial entry price: {entry_price}")
+
+    # --- Инициализация: бот ещё не «видел» ни одного сигнала ---
+    prev_long_signal  = False
+    prev_short_signal = False
+    first_iteration   = True    # на первой итерации только синхронизируемся, без входа
 
     while True:
         try:
@@ -429,6 +440,26 @@ def main_loop():
 
             ema_trend_up   = df_1h['ema_fast'].iloc[-2] > df_1h['ema_slow'].iloc[-2]
             ema_trend_down = df_1h['ema_fast'].iloc[-2] < df_1h['ema_slow'].iloc[-2]
+
+            # --- Текущее состояние сигнала ---
+            long_signal  = ema_trend_up   and st_1h == 'GREEN' and macd_state == 'BULL'
+            short_signal = ema_trend_down and st_1h == 'RED'   and macd_state == 'BEAR'
+
+            # --- Синхронизация / детект перехода ---
+            if first_iteration:
+                # Запоминаем текущее состояние БЕЗ входа
+                prev_long_signal  = long_signal
+                prev_short_signal = short_signal
+                new_long_transition  = False
+                new_short_transition = False
+                print(f"Startup sync: LONG={long_signal} SHORT={short_signal}. "
+                      f"Waiting for a fresh signal (no entry on this state).")
+                first_iteration = False
+            else:
+                new_long_transition  = long_signal  and not prev_long_signal
+                new_short_transition = short_signal and not prev_short_signal
+                prev_long_signal  = long_signal
+                prev_short_signal = short_signal
 
             pnl = get_unrealized_pnl_percentage() or 0.0
 
@@ -469,11 +500,8 @@ def main_loop():
                 entry_price      = None
                 send_telegram_alert(df_1h, df_4h, st_1h, macd_state)
 
-            # ====== LONG ======
-            elif (position != 'LONG'
-                  and ema_trend_up
-                  and st_1h == 'GREEN'
-                  and macd_state == 'BULL'):
+            # ====== LONG (вход только по свежему переходу сигнала) ======
+            elif position != 'LONG' and new_long_transition:
                 close_position('SELL')
                 execute_trade('BUY')
                 status           = None
@@ -490,17 +518,14 @@ def main_loop():
             elif position == 'LONG' and status == 'FIRST_TAKE_PROFIT' and pnl >= 8.0:
                 take_profit(7)
                 status = 'SECOND_TAKE_PROFIT'
-            elif position == 'LONG' and status == 'SECOND_TAKE_PROFIT' and pnl >= 12.0:
+            elif position == 'LONG' and status == 'SECOND_TAKE_PROFIT' and pnl >= 28.0:
                 take_profit(3)
                 status           = None
                 breakeven_active = False
                 entry_price      = None
 
-            # ====== SHORT ======
-            elif (position != 'SHORT'
-                  and ema_trend_down
-                  and st_1h == 'RED'
-                  and macd_state == 'BEAR'):
+            # ====== SHORT (вход только по свежему переходу сигнала) ======
+            elif position != 'SHORT' and new_short_transition:
                 close_position('BUY')
                 execute_trade('SELL')
                 status           = None
@@ -517,7 +542,7 @@ def main_loop():
             elif position == 'SHORT' and status == 'FIRST_TAKE_PROFIT' and pnl >= 8.0:
                 take_profit(7)
                 status = 'SECOND_TAKE_PROFIT'
-            elif position == 'SHORT' and status == 'SECOND_TAKE_PROFIT' and pnl >= 12.0:
+            elif position == 'SHORT' and status == 'SECOND_TAKE_PROFIT' and pnl >= 28.0:
                 take_profit(3)
                 status           = None
                 breakeven_active = False
@@ -535,6 +560,8 @@ def main_loop():
             print(f"1H SuperTrend: {st_1h}")
             print(f"4H MACD: {df_4h['MACD'].iloc[-1]:.5f} | Signal: {df_4h['Signal'].iloc[-1]:.5f}")
             print(f"4H MACD state: {macd_state}")
+            print(f"Signal now: LONG={long_signal} SHORT={short_signal} "
+                  f"| New: LONG={new_long_transition} SHORT={new_short_transition}")
             print(f"Last close: {df_1h['close'].iloc[-1]:.5f}")
 
             time.sleep(5)
