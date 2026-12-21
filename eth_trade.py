@@ -527,7 +527,7 @@ def main_loop():
                 if entry_price is None:
                     entry_price = get_entry_price()
                 breakeven_active = True
-            elif position == 'LONG' and status == 'SECOND_TAKE_PROFIT' and pnl >= 28.0:
+            elif position == 'LONG' and status == 'SECOND_TAKE_PROFIT' and pnl >= 12.0:
                 take_profit(0.01)
                 status           = None
                 breakeven_active = False
@@ -553,7 +553,7 @@ def main_loop():
                 if entry_price is None:
                     entry_price = get_entry_price()
                 breakeven_active = True
-            elif position == 'SHORT' and status == 'SECOND_TAKE_PROFIT' and pnl >= 28.0:
+            elif position == 'SHORT' and status == 'SECOND_TAKE_PROFIT' and pnl >= 12.0:
                 take_profit(0.01)
                 status           = None
                 breakeven_active = False

@@ -76,7 +76,7 @@ def get_historical_data_4h():
 # ---------- Позиции / PnL ----------
 def get_current_position():
     try:
-        positions = client.get_position_risk(symbol=symbol)
+        positions = client.futures_position_information(symbol=symbol)
         for pos in positions:
             amt = float(pos.get("positionAmt", 0))
             if amt > 0:
@@ -91,7 +91,7 @@ def get_current_position():
 
 def get_unrealized_pnl_percentage():
     try:
-        positions = client.get_position_risk(symbol=symbol)
+        positions = client.futures_position_information(symbol=symbol)
         for pos in positions:
             amt = float(pos.get("positionAmt", 0))
             if amt == 0:
@@ -383,6 +383,9 @@ def main_loop():
 
             ema_trend_up   = df_1h['ema_fast'].iloc[-2] > df_1h['ema_slow'].iloc[-2]
             ema_trend_down = df_1h['ema_fast'].iloc[-2] < df_1h['ema_slow'].iloc[-2]
+
+            # Обновляем реальную позицию с биржи (а не полагаемся только на кэш)
+            position = get_current_position()
 
             pnl = get_unrealized_pnl_percentage() or 0.0
 
