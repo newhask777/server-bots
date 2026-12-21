@@ -22,7 +22,7 @@ bot = telebot.TeleBot(TELEGRAM_BOT_TOKEN)
 session = HTTP(api_key=API_KEY, api_secret=API_SECRET)
 
 # Position settings
-symbol = 'SOLUSDT'
+symbol = 'ETHUSDT'
 timeframe = 60
 qty = 0.1
 
