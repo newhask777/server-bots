@@ -10,8 +10,8 @@ import sys
 
 
 # Bybit api tokens
-API_KEY = '4I3fwVkcfK61OAxuWZ'
-API_SECRET = 'BMO7aNrKXOjTRsgEnBNFIiKEcG9xpeAcwlVD'
+API_KEY = '4du8yGi9iQTDgWmaag'
+API_SECRET = 'Za60fvGuGANJ5tDwirJFWaocT97RZ519jt01'
 
 # Telegram api tokens
 TELEGRAM_BOT_TOKEN = '8968569374:AAGW76iTBj-dcA6hmQ3EgkO5pwbExNAuijA'
@@ -45,7 +45,7 @@ stop_loss_pct = -40.0
 position = None
 status = None
 entry_price = None          # цена входа (avgPrice с биржи)
-breakeven_active = False    # флаг безубытка после TP1
+breakeven_active = False    # флаг безубытка после TP2
 
 # --- Анти-вход на "старом" сигнале ---
 prev_long_signal  = False
@@ -447,13 +447,20 @@ def main_loop():
 
             # --- Синхронизация / детект перехода ---
             if first_iteration:
-                # Запоминаем текущее состояние БЕЗ входа
+                # На первом запуске вход разрешён ТОЛЬКО по свежему кресту MACD (4H).
+                # Иначе — просто синхронизируемся и ждём следующего сигнала.
                 prev_long_signal  = long_signal
                 prev_short_signal = short_signal
-                new_long_transition  = False
-                new_short_transition = False
-                print(f"Startup sync: LONG={long_signal} SHORT={short_signal}. "
-                      f"Waiting for a fresh signal (no entry on this state).")
+                new_long_transition  = long_signal  and macd_cross_up_4h
+                new_short_transition = short_signal and macd_cross_down_4h
+
+                if new_long_transition or new_short_transition:
+                    print(f"Startup: fresh MACD cross detected -> entry allowed. "
+                          f"MACD_CROSS_UP={macd_cross_up_4h} MACD_CROSS_DOWN={macd_cross_down_4h}")
+                else:
+                    print(f"Startup sync: LONG={long_signal} SHORT={short_signal}. "
+                          f"No fresh MACD cross — waiting for a new signal (no entry).")
+
                 first_iteration = False
             else:
                 new_long_transition  = long_signal  and not prev_long_signal
@@ -467,7 +474,7 @@ def main_loop():
             if position and entry_price is None:
                 entry_price = get_entry_price()
 
-            # ====== BREAKEVEN STOP (после первого TP) ======
+            # ====== BREAKEVEN STOP (после второго TP) ======
             # position НЕ трогаем — он умышленно sticky по логике стратегии
             if breakeven_active and position and entry_price:
                 current_price = df_1h['close'].iloc[-1]
@@ -514,10 +521,12 @@ def main_loop():
                 status = 'FIRST_TAKE_PROFIT'
                 if entry_price is None:
                     entry_price = get_entry_price()
-                breakeven_active = True
             elif position == 'LONG' and status == 'FIRST_TAKE_PROFIT' and pnl >= 8.0:
                 take_profit(70)
                 status = 'SECOND_TAKE_PROFIT'
+                if entry_price is None:
+                    entry_price = get_entry_price()
+                breakeven_active = True
             elif position == 'LONG' and status == 'SECOND_TAKE_PROFIT' and pnl >= 12.0:
                 take_profit(30)
                 status           = None
@@ -538,10 +547,12 @@ def main_loop():
                 status = 'FIRST_TAKE_PROFIT'
                 if entry_price is None:
                     entry_price = get_entry_price()
-                breakeven_active = True
             elif position == 'SHORT' and status == 'FIRST_TAKE_PROFIT' and pnl >= 8.0:
                 take_profit(70)
                 status = 'SECOND_TAKE_PROFIT'
+                if entry_price is None:
+                    entry_price = get_entry_price()
+                breakeven_active = True
             elif position == 'SHORT' and status == 'SECOND_TAKE_PROFIT' and pnl >= 12.0:
                 take_profit(30)
                 status           = None
@@ -560,6 +571,7 @@ def main_loop():
             print(f"1H SuperTrend: {st_1h}")
             print(f"4H MACD: {df_4h['MACD'].iloc[-1]:.5f} | Signal: {df_4h['Signal'].iloc[-1]:.5f}")
             print(f"4H MACD state: {macd_state}")
+            print(f"4H MACD cross: UP={macd_cross_up_4h} DOWN={macd_cross_down_4h}")
             print(f"Signal now: LONG={long_signal} SHORT={short_signal} "
                   f"| New: LONG={new_long_transition} SHORT={new_short_transition}")
             print(f"Last close: {df_1h['close'].iloc[-1]:.5f}")
