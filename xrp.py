@@ -10,8 +10,8 @@ import sys
 
 
 # Bybit api tokens
-API_KEY = '4du8yGi9iQTDgWmaag'
-API_SECRET = 'Za60fvGuGANJ5tDwirJFWaocT97RZ519jt01'
+API_KEY = 'LTn1eidZroEUWYraEI'
+API_SECRET = '3tvukBNJFKPbl4tcQGaTIj1i2hFFC7i4VYQY'
 
 # Telegram api tokens
 TELEGRAM_BOT_TOKEN = '8968569374:AAGW76iTBj-dcA6hmQ3EgkO5pwbExNAuijA'

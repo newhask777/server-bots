@@ -10,8 +10,8 @@ import sys
 
 
 # Bybit api tokens
-API_KEY = '4du8yGi9iQTDgWmaag'
-API_SECRET = 'Za60fvGuGANJ5tDwirJFWaocT97RZ519jt01'
+API_KEY = 'LTn1eidZroEUWYraEI'
+API_SECRET = '3tvukBNJFKPbl4tcQGaTIj1i2hFFC7i4VYQY'
 
 # Telegram api tokens
 TELEGRAM_BOT_TOKEN = '8968569374:AAGW76iTBj-dcA6hmQ3EgkO5pwbExNAuijA'
@@ -527,7 +527,7 @@ def main_loop():
                 if entry_price is None:
                     entry_price = get_entry_price()
                 breakeven_active = True
-            elif position == 'LONG' and status == 'SECOND_TAKE_PROFIT' and pnl >= 28.0:
+            elif position == 'LONG' and status == 'SECOND_TAKE_PROFIT' and pnl >= 12.0:
                 take_profit(0.1)
                 status           = None
                 breakeven_active = False
@@ -553,7 +553,7 @@ def main_loop():
                 if entry_price is None:
                     entry_price = get_entry_price()
                 breakeven_active = True
-            elif position == 'SHORT' and status == 'SECOND_TAKE_PROFIT' and pnl >= 28.0:
+            elif position == 'SHORT' and status == 'SECOND_TAKE_PROFIT' and pnl >= 12.0:
                 take_profit(0.1)
                 status           = None
                 breakeven_active = False
