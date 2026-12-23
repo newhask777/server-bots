@@ -22,7 +22,7 @@ bot = telebot.TeleBot(TELEGRAM_BOT_TOKEN)
 session = HTTP(api_key=API_KEY, api_secret=API_SECRET)
 
 # Position settings
-symbol = 'PUMPUSDT'
+symbol = 'PUMPFUNUSDT'
 timeframe = 'D'   # 1D таймфрейм (Bybit: 'D' = daily)
 qty = 2500
 

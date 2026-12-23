@@ -21,6 +21,8 @@ bot = telebot.TeleBot(TELEGRAM_BOT_TOKEN)
 
 session = HTTP(api_key=API_KEY, api_secret=API_SECRET)
 
+bot_name = "SOL_TRADE"
+
 # Position settings
 symbol = 'ZECUSDT'
 timeframe = 60
@@ -40,7 +42,18 @@ st_lookback = 10
 st_multiplier = 3
 
 # Stop loss %
-stop_loss_pct = -40.0
+stop_loss_pct = -24.0
+
+# ============ PUMP PROTECTION ============
+pump_protection_enabled = True
+pump_lookback_candles   = 3      # за сколько последних 1H свечей считаем импульс
+pump_pct_threshold      = 5.0    # % роста close за N свечей = памп
+pump_single_candle_pct  = 3.0    # % роста последней 1H свечи = аномалия
+pump_atr_multiplier     = 3.5    # превышение движения над ATR(14) = аномалия
+pump_cooldown_minutes   = 15     # минут блокировки входа после пампа
+
+last_pump_time = None
+# ========================================
 
 position = None
 status = None
@@ -355,6 +368,94 @@ def get_supertrend_direction(df):
     return 'GREEN' if df['close'].iloc[-1] > df['supertrend'].iloc[-1] else 'RED'
 
 
+# ---------- PUMP PROTECTION ----------
+def detect_pump(df):
+    """
+    Определяет аномальный резкий рост цены (памп) на 1H.
+    Возвращает (is_pump, details_dict).
+    """
+    if df is None or len(df) < max(pump_lookback_candles + 1, 20):
+        return False, {}
+
+    close_now = float(df['close'].iloc[-1])
+    open_now  = float(df['open'].iloc[-1])
+    close_ago = float(df['close'].iloc[-(pump_lookback_candles + 1)])
+
+    if close_now <= 0 or close_ago <= 0 or open_now <= 0:
+        return False, {}
+
+    pct_change      = (close_now - close_ago) / close_ago * 100.0
+    last_candle_pct = (close_now - open_now)  / open_now  * 100.0
+
+    # ATR(14) — нормализует движение к текущей волатильности
+    tr1 = df['high'] - df['low']
+    tr2 = (df['high'] - df['close'].shift(1)).abs()
+    tr3 = (df['low']  - df['close'].shift(1)).abs()
+    tr  = pd.concat([tr1, tr2, tr3], axis=1).max(axis=1)
+    atr = float(tr.ewm(span=14, adjust=False).mean().iloc[-1])
+
+    move      = close_now - close_ago
+    atr_ratio = move / atr if atr > 0 else 0.0
+
+    is_pump = (
+        (pct_change      >= pump_pct_threshold) or
+        (last_candle_pct >= pump_single_candle_pct) or
+        (atr_ratio       >= pump_atr_multiplier)
+    )
+
+    details = {
+        'pct_change':      round(pct_change, 2),
+        'last_candle_pct': round(last_candle_pct, 2),
+        'atr_ratio':       round(atr_ratio, 2),
+        'lookback':        pump_lookback_candles,
+    }
+    return is_pump, details
+
+
+def mark_pump_detected():
+    global last_pump_time
+    last_pump_time = datetime.now()
+
+
+def pump_cooldown_active():
+    """True — если с момента последнего пампа прошло меньше cooldown-периода."""
+    if last_pump_time is None:
+        return False
+    elapsed_min = (datetime.now() - last_pump_time).total_seconds() / 60.0
+    return elapsed_min < pump_cooldown_minutes
+
+
+def send_telegram_alert_pump(df_1h, details, active_pump=True):
+    try:
+        if active_pump:
+            title = "⚠️ *PUMP PROTECTION — ENTRY BLOCKED*"
+            body = (
+                f"Change {details.get('lookback', 3)}H: `{details.get('pct_change', 0)}%`\n"
+                f"Last candle: `{details.get('last_candle_pct', 0)}%`\n"
+                f"ATR ratio: `{details.get('atr_ratio', 0)}x`\n"
+                f"Cooldown: {pump_cooldown_minutes} min"
+            )
+        else:
+            title = "⚠️ *PUMP COOLDOWN — ENTRY BLOCKED*"
+            elapsed = (datetime.now() - last_pump_time).total_seconds() / 60.0
+            remain  = max(0.0, pump_cooldown_minutes - elapsed)
+            body = (
+                f"Last pump: `{last_pump_time.strftime('%H:%M:%S')}`\n"
+                f"Remaining: `{remain:.1f} min`"
+            )
+
+        message = (
+            f"{title}\n"
+            f"Time: `{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}`\n"
+            f"Symbol: *{symbol}*\n"
+            f"Price: `{df_1h['close'].iloc[-1]:.5f}`\n"
+            f"{body}"
+        )
+        bot.send_message(TELEGRAM_CHAT_ID, message, parse_mode='Markdown')
+    except Exception as e:
+        print(f"Telegram send error: {e}")
+
+
 # ---------- Telegram ----------
 def send_telegram_alert(df_1h, df_4h, st_1h, macd_state):
     try:
@@ -393,6 +494,7 @@ def send_telegram_alert_signal(cross):
 def main_loop():
     global position, status, entry_price, breakeven_active
     global prev_long_signal, prev_short_signal, first_iteration
+    global last_pump_time
 
     position = get_current_position()
     print(f"Initial position: {position}")
@@ -406,6 +508,7 @@ def main_loop():
     prev_long_signal  = False
     prev_short_signal = False
     first_iteration   = True    # на первой итерации только синхронизируемся, без входа
+    last_pump_time    = None    # сбрасываем кулдаун пампа при старте
 
     while True:
         try:
@@ -467,6 +570,27 @@ def main_loop():
                 new_short_transition = short_signal and not prev_short_signal
                 prev_long_signal  = long_signal
                 prev_short_signal = short_signal
+
+            # ============ PUMP PROTECTION ============
+            pump_blocked   = False
+            pump_is_active = False
+            pump_details   = {}
+
+            if pump_protection_enabled:
+                pump_is_active, pump_details = detect_pump(df_1h)
+                if pump_is_active:
+                    mark_pump_detected()
+
+                if pump_is_active or pump_cooldown_active():
+                    pump_blocked = True
+                    if new_long_transition or new_short_transition:
+                        print(f"⚠️ PUMP PROTECTION: entry blocked. "
+                              f"is_pump={pump_is_active} details={pump_details}")
+                        send_telegram_alert_pump(df_1h, pump_details,
+                                                 active_pump=pump_is_active)
+                    new_long_transition  = False
+                    new_short_transition = False
+            # ========================================
 
             pnl = get_unrealized_pnl_percentage() or 0.0
 
@@ -561,6 +685,7 @@ def main_loop():
 
             # ====== Вывод состояния ======
             print(f"\n{datetime.now()}")
+            print(f"BOT: {bot_name}")
             print(f"Symbol: {symbol}")
             print(f"Position: {position}")
             print(f"Entry price: {entry_price}")
@@ -574,6 +699,7 @@ def main_loop():
             print(f"4H MACD cross: UP={macd_cross_up_4h} DOWN={macd_cross_down_4h}")
             print(f"Signal now: LONG={long_signal} SHORT={short_signal} "
                   f"| New: LONG={new_long_transition} SHORT={new_short_transition}")
+            print(f"Pump: active={pump_is_active} blocked={pump_blocked} details={pump_details}")
             print(f"Last close: {df_1h['close'].iloc[-1]:.5f}")
 
             time.sleep(5)
