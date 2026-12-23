@@ -10,8 +10,8 @@ import sys
 
 
 # Bybit api tokens
-API_KEY = 'LTn1eidZroEUWYraEI'
-API_SECRET = '3tvukBNJFKPbl4tcQGaTIj1i2hFFC7i4VYQY'
+API_KEY = '4du8yGi9iQTDgWmaag'
+API_SECRET = 'Za60fvGuGANJ5tDwirJFWaocT97RZ519jt01'
 
 # Telegram api tokens
 TELEGRAM_BOT_TOKEN = '8968569374:AAGW76iTBj-dcA6hmQ3EgkO5pwbExNAuijA'
@@ -22,9 +22,9 @@ bot = telebot.TeleBot(TELEGRAM_BOT_TOKEN)
 session = HTTP(api_key=API_KEY, api_secret=API_SECRET)
 
 # Position settings
-symbol = 'SOLUSDT'
+symbol = 'ZECUSDT'
 timeframe = 60
-qty = 0.7
+qty = 0.1
 
 # EMA params (1H)
 ema_fast = 25
@@ -517,18 +517,18 @@ def main_loop():
                 send_telegram_alert(df_1h, df_4h, st_1h, macd_state)
 
             elif position == 'LONG' and status is None and pnl >= 4.0:
-                take_profit(0.4)
+                take_profit(0.06)
                 status = 'FIRST_TAKE_PROFIT'
                 if entry_price is None:
                     entry_price = get_entry_price()
             elif position == 'LONG' and status == 'FIRST_TAKE_PROFIT' and pnl >= 8.0:
-                take_profit(0.2)
+                take_profit(0.03)
                 status = 'SECOND_TAKE_PROFIT'
                 if entry_price is None:
                     entry_price = get_entry_price()
                 breakeven_active = True
             elif position == 'LONG' and status == 'SECOND_TAKE_PROFIT' and pnl >= 12.0:
-                take_profit(0.1)
+                take_profit(0.01)
                 status           = None
                 breakeven_active = False
                 entry_price      = None
@@ -543,18 +543,18 @@ def main_loop():
                 send_telegram_alert(df_1h, df_4h, st_1h, macd_state)
 
             elif position == 'SHORT' and status is None and pnl >= 4.0:
-                take_profit(0.4)
+                take_profit(0.06)
                 status = 'FIRST_TAKE_PROFIT'
                 if entry_price is None:
                     entry_price = get_entry_price()
             elif position == 'SHORT' and status == 'FIRST_TAKE_PROFIT' and pnl >= 8.0:
-                take_profit(0.2)
+                take_profit(0.03)
                 status = 'SECOND_TAKE_PROFIT'
                 if entry_price is None:
                     entry_price = get_entry_price()
                 breakeven_active = True
             elif position == 'SHORT' and status == 'SECOND_TAKE_PROFIT' and pnl >= 12.0:
-                take_profit(0.1)
+                take_profit(0.01)
                 status           = None
                 breakeven_active = False
                 entry_price      = None
