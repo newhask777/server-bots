@@ -425,18 +425,18 @@ def main_loop():
                 entry_price      = get_entry_price()
                 send_telegram_alert(df_1d, st_1d)
 
-            elif position == 'LONG' and status is None and pnl >= 10.0:
+            elif position == 'LONG' and status is None and pnl >= 4.0:
                 take_profit(6)
                 status = 'FIRST_TAKE_PROFIT'
                 if entry_price is None:
                     entry_price = get_entry_price()
-            elif position == 'LONG' and status == 'FIRST_TAKE_PROFIT' and pnl >= 15.0:
+            elif position == 'LONG' and status == 'FIRST_TAKE_PROFIT' and pnl >= 8.0:
                 take_profit(3)
                 status = 'SECOND_TAKE_PROFIT'
                 if entry_price is None:
                     entry_price = get_entry_price()
                 breakeven_active = True
-            elif position == 'LONG' and status == 'SECOND_TAKE_PROFIT' and pnl >= 30.0:
+            elif position == 'LONG' and status == 'SECOND_TAKE_PROFIT' and pnl >= 12.0:
                 take_profit(2)
                 status           = None
                 breakeven_active = False
@@ -451,18 +451,18 @@ def main_loop():
                 entry_price      = get_entry_price()
                 send_telegram_alert(df_1d, st_1d)
 
-            elif position == 'SHORT' and status is None and pnl >= 10.0:
+            elif position == 'SHORT' and status is None and pnl >= 4.0:
                 take_profit(6)
                 status = 'FIRST_TAKE_PROFIT'
                 if entry_price is None:
                     entry_price = get_entry_price()
-            elif position == 'SHORT' and status == 'FIRST_TAKE_PROFIT' and pnl >= 15.0:
+            elif position == 'SHORT' and status == 'FIRST_TAKE_PROFIT' and pnl >= 8.0:
                 take_profit(3)
                 status = 'SECOND_TAKE_PROFIT'
                 if entry_price is None:
                     entry_price = get_entry_price()
                 breakeven_active = True
-            elif position == 'SHORT' and status == 'SECOND_TAKE_PROFIT' and pnl >= 30.0:
+            elif position == 'SHORT' and status == 'SECOND_TAKE_PROFIT' and pnl >= 12.0:
                 take_profit(2)
                 status           = None
                 breakeven_active = False
