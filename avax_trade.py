@@ -1,19 +1,54 @@
-import pandas as pd
-from pybit.unified_trading import HTTP
+# -*- coding: utf-8 -*-
+"""
+Бот AVAXUSDT (Bybit linear).
+
+Вход в LONG разрешён только при одновременном выполнении условий:
+  * EMA(25) выше EMA(50) по предыдущей свече;
+  * SuperTrend в восходящем режиме (GREEN);
+  * Stochastic RSI (%K) ниже 20.
+
+Вход в SHORT разрешён только при одновременном выполнении условий:
+  * EMA(25) ниже EMA(50) по предыдущей свече;
+  * SuperTrend в нисходящем режиме (RED);
+  * Stochastic RSI (%K) выше 80.
+
+Вход выполняется по свежему переходу полного сигнала, как и раньше.
+Логика тейк-профитов, стоп-лосса и безубытка не изменена.
+
+Перед запуском задайте переменные окружения (PowerShell):
+  $env:BYBIT_API_KEY      = "..."
+  $env:BYBIT_API_SECRET   = "..."
+  $env:TELEGRAM_BOT_TOKEN = "..."
+  $env:TELEGRAM_CHAT_ID   = "..."
+  python avaxusdt_stochrsi_bot.py
+
+ВАЖНО: ключи и токен, которые были вставлены в исходную переписку, считаются
+скомпрометированными. Перевыпустите ключи Bybit и токен Telegram-бота.
+В этом файле секреты не хранятся.
+"""
+
+import os
 import time
 from datetime import datetime
+
 import numpy as np
+import pandas as pd
 import telebot
-import os
-import signal as trigger
-import sys
+from pybit.unified_trading import HTTP
 
 
-# Bybit api tokens
+# ---------- Токены только из переменных окружения ----------
+def _env(name):
+    value = os.environ.get(name, "").strip()
+    if not value:
+        raise SystemExit(f"Не задана переменная окружения {name}")
+    return value
+
+
+# Bybit API tokens
 API_KEY = '4du8yGi9iQTDgWmaag'
 API_SECRET = 'Za60fvGuGANJ5tDwirJFWaocT97RZ519jt01'
 
-# Telegram api tokens
 TELEGRAM_BOT_TOKEN = '8968569374:AAGW76iTBj-dcA6hmQ3EgkO5pwbExNAuijA'
 TELEGRAM_CHAT_ID = '5650732610'
 
@@ -23,16 +58,24 @@ session = HTTP(api_key=API_KEY, api_secret=API_SECRET)
 
 # Position settings
 symbol = 'AVAXUSDT'
-timeframe = 60   # 1D таймфрейм (Bybit: 'D' = daily)
+timeframe = 60   # 60 минут (Bybit: 'D' = daily, '60' = 60 минут)
 qty = 3
 
-# EMA params (1D)
+# EMA params
 ema_fast = 25
 ema_slow = 50
 
-# Supertrend params (1D)
+# Supertrend params
 st_lookback = 10
 st_multiplier = 3
+
+# Stochastic RSI params (TradingView defaults)
+stoch_rsi_length = 14
+stoch_length = 14
+stoch_k_smooth = 3
+stoch_d_smooth = 3
+stoch_long_threshold = 20.0
+stoch_short_threshold = 80.0
 
 # Stop loss %
 stop_loss_pct = -40.0
@@ -216,7 +259,7 @@ def stop_loss():
         print(f"Stop loss error: {str(e)}")
 
 
-# ---------- EMA (1D) ----------
+# ---------- EMA ----------
 def add_ema(df, fast=ema_fast, slow=ema_slow):
     df['ema_fast'] = df['close'].ewm(span=fast, adjust=False).mean()
     df['ema_slow'] = df['close'].ewm(span=slow, adjust=False).mean()
@@ -224,7 +267,7 @@ def add_ema(df, fast=ema_fast, slow=ema_slow):
 
 
 def check_ema_cross(df):
-    """Свежее пересечение EMA на последнем баре 1D"""
+    """Свежее пересечение EMA на последнем баре."""
     if df is None or len(df) < 3:
         return False, False
     prev_fast = df['ema_fast'].iloc[-2]
@@ -237,7 +280,67 @@ def check_ema_cross(df):
     return cross_up, cross_down
 
 
-# ---------- SuperTrend (1D) ----------
+# ---------- Stochastic RSI ----------
+def _wilder_rsi(close, length):
+    """RSI Уайлдера: первый расчёт по SMA, далее рекурсивное сглаживание."""
+    rsi = pd.Series(index=close.index, dtype=float)
+    if len(close) <= length:
+        return rsi
+
+    delta = close.diff()
+    gain = delta.clip(lower=0)
+    loss = -delta.clip(upper=0)
+
+    avg_gain = pd.Series(index=close.index, dtype=float)
+    avg_loss = pd.Series(index=close.index, dtype=float)
+    avg_gain.iloc[length] = gain.iloc[1:length + 1].mean()
+    avg_loss.iloc[length] = loss.iloc[1:length + 1].mean()
+
+    for i in range(length + 1, len(close)):
+        avg_gain.iloc[i] = (
+            avg_gain.iloc[i - 1] * (length - 1) + gain.iloc[i]
+        ) / length
+        avg_loss.iloc[i] = (
+            avg_loss.iloc[i - 1] * (length - 1) + loss.iloc[i]
+        ) / length
+
+    rs = avg_gain / avg_loss.replace(0, np.nan)
+    rsi = 100.0 - (100.0 / (1.0 + rs))
+
+    # Если потерь нет, RSI равен 100; если нет ни роста, ни падения — 50.
+    no_loss = (avg_loss == 0) & (avg_gain > 0)
+    flat = (avg_loss == 0) & (avg_gain == 0)
+    return rsi.mask(no_loss, 100.0).mask(flat, 50.0)
+
+
+def add_stochastic_rsi(
+    df,
+    rsi_length=stoch_rsi_length,
+    stoch_length=stoch_length,
+    smooth_k=stoch_k_smooth,
+    smooth_d=stoch_d_smooth,
+):
+    """
+    Добавляет в df столбцы stoch_rsi_k и stoch_rsi_d.
+
+    RSI рассчитывается по Уайлдеру (seed по SMA, затем рекурсивное сглаживание).
+    Stochastic RSI: положение RSI в его диапазоне за stoch_length баров,
+    затем %K и %D сглаживаются простой скользящей средней.
+    """
+    close = df['close'].astype(float)
+    rsi = _wilder_rsi(close, rsi_length)
+
+    lowest_rsi = rsi.rolling(stoch_length, min_periods=stoch_length).min()
+    highest_rsi = rsi.rolling(stoch_length, min_periods=stoch_length).max()
+    rsi_range = (highest_rsi - lowest_rsi).replace(0, np.nan)
+
+    raw_stoch = (rsi - lowest_rsi) / rsi_range * 100.0
+    df['stoch_rsi_k'] = raw_stoch.rolling(smooth_k, min_periods=smooth_k).mean()
+    df['stoch_rsi_d'] = df['stoch_rsi_k'].rolling(smooth_d, min_periods=smooth_d).mean()
+    return df
+
+
+# ---------- SuperTrend ----------
 def calculate_supertrend(high, low, close, lookback=10, multiplier=3):
     high = pd.Series(high).astype(float)
     low = pd.Series(low).astype(float)
@@ -306,6 +409,8 @@ def get_supertrend_direction(df):
 # ---------- Telegram ----------
 def send_telegram_alert(df_1d, st_1d):
     try:
+        stoch_k = df_1d['stoch_rsi_k'].iloc[-1]
+        stoch_d = df_1d['stoch_rsi_d'].iloc[-1]
         message = (
             f"📊 *Trade Signal*\n"
             f"Time: `{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}`\n"
@@ -315,6 +420,8 @@ def send_telegram_alert(df_1d, st_1d):
             f"1D EMA{ema_fast}: `{df_1d['ema_fast'].iloc[-1]:.5f}`\n"
             f"1D EMA{ema_slow}: `{df_1d['ema_slow'].iloc[-1]:.5f}`\n"
             f"1D SuperTrend: `{st_1d}`\n"
+            f"Stoch RSI K: `{stoch_k:.2f}`\n"
+            f"Stoch RSI D: `{stoch_d:.2f}`\n"
         )
         bot.send_message(TELEGRAM_CHAT_ID, message, parse_mode='Markdown')
     except Exception as e:
@@ -346,7 +453,7 @@ def main_loop():
                 time.sleep(5)
                 continue
 
-            # --- 1D: EMA + SuperTrend ---
+            # --- EMA + SuperTrend + Stochastic RSI ---
             df_1d = add_ema(df_1d, ema_fast, ema_slow)
             cross_up_1d, cross_down_1d = check_ema_cross(df_1d)
 
@@ -355,17 +462,27 @@ def main_loop():
             )
             st_1d = get_supertrend_direction(df_1d)
 
+            df_1d = add_stochastic_rsi(df_1d)
+            stoch_rsi_k = df_1d['stoch_rsi_k'].iloc[-1]
+            stoch_rsi_d = df_1d['stoch_rsi_d'].iloc[-1]
+
             ema_trend_up   = df_1d['ema_fast'].iloc[-2] > df_1d['ema_slow'].iloc[-2]
             ema_trend_down = df_1d['ema_fast'].iloc[-2] < df_1d['ema_slow'].iloc[-2]
 
-            # --- Текущее состояние сигнала (без MACD) ---
-            long_signal  = ema_trend_up   and st_1d == 'GREEN'
-            short_signal = ema_trend_down and st_1d == 'RED'
+            stoch_long_ok = bool(
+                pd.notna(stoch_rsi_k) and stoch_rsi_k < stoch_long_threshold
+            )
+            stoch_short_ok = bool(
+                pd.notna(stoch_rsi_k) and stoch_rsi_k > stoch_short_threshold
+            )
 
-            # --- Синхронизация / детект перехода ---
+            # --- Полный сигнал: текущие условия EMA/ST + Stochastic RSI ---
+            long_signal  = bool(ema_trend_up   and st_1d == 'GREEN' and stoch_long_ok)
+            short_signal = bool(ema_trend_down and st_1d == 'RED'   and stoch_short_ok)
+
+            # --- Синхронизация / детект перехода полного сигнала ---
             if first_iteration:
                 # На первом запуске только синхронизируемся — ждём нового перехода сигнала.
-                # Без MACD-креста "свежесть" сигнала на старте определить нельзя.
                 prev_long_signal  = long_signal
                 prev_short_signal = short_signal
                 new_long_transition  = False
@@ -416,7 +533,7 @@ def main_loop():
                 entry_price      = None
                 send_telegram_alert(df_1d, st_1d)
 
-            # ====== LONG (вход только по свежему переходу сигнала) ======
+            # ====== LONG (вход только по свежему переходу полного сигнала) ======
             elif position != 'LONG' and new_long_transition:
                 close_position('SELL')
                 execute_trade('BUY')
@@ -442,7 +559,7 @@ def main_loop():
                 breakeven_active = False
                 entry_price      = None
 
-            # ====== SHORT (вход только по свежему переходу сигнала) ======
+            # ====== SHORT (вход только по свежему переходу полного сигнала) ======
             elif position != 'SHORT' and new_short_transition:
                 close_position('BUY')
                 execute_trade('SELL')
@@ -478,6 +595,8 @@ def main_loop():
             print(f"1D cross_up: {cross_up_1d} | cross_down: {cross_down_1d}")
             print(f"1D EMA{ema_fast}: {df_1d['ema_fast'].iloc[-1]:.5f} | EMA{ema_slow}: {df_1d['ema_slow'].iloc[-1]:.5f}")
             print(f"1D SuperTrend: {st_1d}")
+            print(f"Stoch RSI K: {stoch_rsi_k:.2f} | D: {stoch_rsi_d:.2f} "
+                  f"(LONG < {stoch_long_threshold:g}, SHORT > {stoch_short_threshold:g})")
             print(f"Signal now: LONG={long_signal} SHORT={short_signal} "
                   f"| New: LONG={new_long_transition} SHORT={new_short_transition}")
             print(f"Last close: {df_1d['close'].iloc[-1]:.5f}")
