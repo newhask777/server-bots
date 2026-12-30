@@ -49,17 +49,20 @@ def _env(name):
     return value
 
 
-API_KEY = _env("BYBIT_API_KEY")
-API_SECRET = _env("BYBIT_API_SECRET")
+# API_KEY = _env("BYBIT_API_KEY")
+# API_SECRET = _env("BYBIT_API_SECRET")
 
-TELEGRAM_BOT_TOKEN = _env("TELEGRAM_BOT_TOKEN")
-TELEGRAM_CHAT_ID = _env("TELEGRAM_CHAT_ID")
+API_KEY = '4du8yGi9iQTDgWmaag'
+API_SECRET = 'Za60fvGuGANJ5tDwirJFWaocT97RZ519jt01'
+
+TELEGRAM_BOT_TOKEN = '8968569374:AAGW76iTBj-dcA6hmQ3EgkO5pwbExNAuijA'
+TELEGRAM_CHAT_ID = '5650732610'
 
 bot = telebot.TeleBot(TELEGRAM_BOT_TOKEN)
 session = HTTP(api_key=API_KEY, api_secret=API_SECRET)
 
 # ---------- Symbol & timeframe ----------
-symbol = "AVAXUSDT"
+symbol = "XRPUSDT"
 timeframe = 60           # 60 minutes
 
 # ---------- Capital & risk ----------
