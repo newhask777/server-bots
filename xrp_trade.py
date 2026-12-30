@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-Bot AVAXUSDT (Bybit linear) — ATR-adaptive TP/SL.
+Bot ETHUSDT (Bybit linear) — ATR-adaptive TP/SL.
 
 Entry signals (unchanged):
   LONG:  EMA(25) > EMA(50) on PREVIOUS candle
@@ -49,9 +49,6 @@ def _env(name):
     return value
 
 
-# API_KEY = _env("BYBIT_API_KEY")
-# API_SECRET = _env("BYBIT_API_SECRET")
-
 API_KEY = '4du8yGi9iQTDgWmaag'
 API_SECRET = 'Za60fvGuGANJ5tDwirJFWaocT97RZ519jt01'
 
@@ -63,7 +60,13 @@ session = HTTP(api_key=API_KEY, api_secret=API_SECRET)
 
 # ---------- Symbol & timeframe ----------
 symbol = "XRPUSDT"
-timeframe = 60           # 60 minutes
+timeframe = 60            # 1 hour  — entry signals
+timeframe_4h = 240        # 4 hours — EMA confirmation
+
+# ---------- 4H EMA confirmation ----------
+# LONG entry only when 4H EMA25 > EMA50 (same direction as 1H)
+# SHORT entry only when 4H EMA25 < EMA50
+ema4h_confirm_enabled = True  # set to False to skip 4H check
 
 # ---------- Capital & risk ----------
 account_capital = 500.0  # USDT — total capital for position sizing
@@ -121,6 +124,17 @@ prev_long_signal  = False
 prev_short_signal = False
 first_iteration   = True
 
+# ---------- Cooldown after position close ----------
+# After closing a position, block re-entry in the SAME direction until:
+#   1) enough candles have passed (cooldown_candles), OR
+#   2) the EMA trend reversed + Stochastic RSI left the entry zone
+cooldown_candles = 3           # minimum candles to wait
+cooldown_long_counter  = 0     # candle count since last LONG exit
+cooldown_short_counter = 0     # candle count since last SHORT exit
+# For condition #2 we also need to detect:
+#   long cooldown ends when ema_fast < ema_slow AND stoch_k > stoch_long_threshold
+#   short cooldown ends when ema_fast > ema_slow AND stoch_k < stoch_short_threshold
+
 
 # ====================================================================
 # DATA
@@ -142,6 +156,34 @@ def get_historical_data():
     for c in ["open", "high", "low", "close", "volume"]:
         df[c] = df[c].astype(float)
     return df
+
+
+def get_4h_data():
+    """Fetch 4H candles for EMA confirmation (no indicators)."""
+    resp = session.get_kline(
+        category="linear", symbol=symbol, interval=timeframe_4h, limit=100
+    )
+    if not resp or "result" not in resp or "list" not in resp["result"]:
+        print("Error: No 4H data received from API")
+        return None
+    df = pd.DataFrame(
+        resp["result"]["list"],
+        columns=["timestamp", "open", "high", "low", "close", "volume", "turnover"],
+    )
+    df = df[::-1]
+    df["timestamp"] = pd.to_datetime(df["timestamp"].astype(int), unit="ms")
+    for c in ["open", "high", "low", "close", "volume"]:
+        df[c] = df[c].astype(float)
+    return df
+
+
+def ema_4h_confirmed(df_4h):
+    """Return (long_ok, short_ok) — whether 4H EMA trend matches the direction."""
+    add_ema(df_4h, ema_fast, ema_slow)
+    return (
+        df_4h["ema_fast"].iloc[-1] > df_4h["ema_slow"].iloc[-1],
+        df_4h["ema_fast"].iloc[-1] < df_4h["ema_slow"].iloc[-1],
+    )
 
 
 # ====================================================================
@@ -482,8 +524,16 @@ def send_telegram_alert(df_cur):
 # ====================================================================
 
 def reset_position_state():
+    """Reset all position state and start cooldown for the closed side."""
     global position, status, entry_price, entry_qty, remaining_qty
     global breakeven_active, tp1_price, tp2_price, tp3_price, sl_price
+    global cooldown_long_counter, cooldown_short_counter
+    if position == "LONG":
+        start_long_cooldown()
+        print(f"{datetime.now()} - Cooldown started for LONG ({cooldown_candles} candles)")
+    elif position == "SHORT":
+        start_short_cooldown()
+        print(f"{datetime.now()} - Cooldown started for SHORT ({cooldown_candles} candles)")
     position = None
     status = None
     entry_price = None
@@ -497,6 +547,64 @@ def reset_position_state():
 
 
 # ====================================================================
+# COOLDOWN — block re-entry after a close
+# ====================================================================
+
+def start_long_cooldown():
+    """Activate cooldown after a LONG position is closed."""
+    global cooldown_long_counter
+    cooldown_long_counter = cooldown_candles
+
+
+def start_short_cooldown():
+    """Activate cooldown after a SHORT position is closed."""
+    global cooldown_short_counter
+    cooldown_short_counter = cooldown_candles
+
+
+def is_long_cooldown(ema_trend_up, stoch_k):
+    """
+    Return True while LONG entry is still blocked.
+    Cooldown for LONG ends when:
+      - candle counter reaches 0, OR
+      - EMA trend flips DOWN (ema_fast < ema_slow) AND Stoch K rises above the threshold
+    """
+    global cooldown_long_counter
+    if cooldown_long_counter <= 0:
+        return False
+    # Check early-exit condition: EMA reversed + stoch left the oversold zone
+    ema_flipped_down = not ema_trend_up  # ema_fast <= ema_slow
+    stoch_left_zone = pd.notna(stoch_k) and stoch_k > stoch_long_threshold
+    if ema_flipped_down and stoch_left_zone:
+        cooldown_long_counter = 0
+        return False
+    # Tick the counter
+    cooldown_long_counter -= 1
+    return True
+
+
+def is_short_cooldown(ema_trend_down, stoch_k):
+    """
+    Return True while SHORT entry is still blocked.
+    Cooldown for SHORT ends when:
+      - candle counter reaches 0, OR
+      - EMA trend flips UP (ema_fast > ema_slow) AND Stoch K drops below the threshold
+    """
+    global cooldown_short_counter
+    if cooldown_short_counter <= 0:
+        return False
+    # Check early-exit condition: EMA reversed + stoch left the overbought zone
+    ema_flipped_up = not ema_trend_down  # ema_fast >= ema_slow
+    stoch_left_zone = pd.notna(stoch_k) and stoch_k < stoch_short_threshold
+    if ema_flipped_up and stoch_left_zone:
+        cooldown_short_counter = 0
+        return False
+    # Tick the counter
+    cooldown_short_counter -= 1
+    return True
+
+
+# ====================================================================
 # MAIN LOOP
 # ====================================================================
 
@@ -504,6 +612,7 @@ def main_loop():
     global position, status, entry_price, entry_qty, remaining_qty
     global breakeven_active, tp1_price, tp2_price, tp3_price, sl_price
     global prev_long_signal, prev_short_signal, first_iteration
+    global cooldown_long_counter, cooldown_short_counter
 
     # --- Sync with exchange ---
     position = get_current_position()
@@ -544,6 +653,18 @@ def main_loop():
             atr_pct = df["atr_pct"].iloc[-1]
             current_close = df["close"].iloc[-1]
 
+            # --- 4H EMA confirmation ---
+            ema_4h_long_ok = True
+            ema_4h_short_ok = True
+            ema_4h_fast = None
+            ema_4h_slow = None
+            if ema4h_confirm_enabled:
+                df_4h = get_4h_data()
+                if df_4h is not None and len(df_4h) >= 2:
+                    ema_4h_long_ok, ema_4h_short_ok = ema_4h_confirmed(df_4h)
+                    ema_4h_fast = df_4h["ema_fast"].iloc[-1]
+                    ema_4h_slow = df_4h["ema_slow"].iloc[-1]
+
             # --- Signal conditions ---
             ema_trend_up = df["ema_fast"].iloc[-2] > df["ema_slow"].iloc[-2]
             ema_trend_down = df["ema_fast"].iloc[-2] < df["ema_slow"].iloc[-2]
@@ -556,10 +677,10 @@ def main_loop():
             )
 
             long_signal = bool(
-                ema_trend_up and st_direction == "GREEN" and stoch_long_ok
+                ema_trend_up and st_direction == "GREEN" and stoch_long_ok and ema_4h_long_ok
             )
             short_signal = bool(
-                ema_trend_down and st_direction == "RED" and stoch_short_ok
+                ema_trend_down and st_direction == "RED" and stoch_short_ok and ema_4h_short_ok
             )
 
             # ATR filter — skip entry when volatility is too high
@@ -595,6 +716,20 @@ def main_loop():
                 print(
                     f"{datetime.now()} - SHORT signal filtered: "
                     f"ATR={atr_pct:.1f}% > {atr_filter_pct}%"
+                )
+                new_short_transition = False
+
+            # Apply cooldown — block re-entry in the same direction after a close
+            if new_long_transition and is_long_cooldown(ema_trend_up, stoch_k):
+                print(
+                    f"{datetime.now()} - LONG signal blocked by cooldown "
+                    f"(counter={cooldown_long_counter})"
+                )
+                new_long_transition = False
+            if new_short_transition and is_short_cooldown(ema_trend_down, stoch_k):
+                print(
+                    f"{datetime.now()} - SHORT signal blocked by cooldown "
+                    f"(counter={cooldown_short_counter})"
                 )
                 new_short_transition = False
 
@@ -788,6 +923,8 @@ def main_loop():
             print(f"\n{datetime.now()}")
             print(f"Symbol: {symbol}")
             print(f"Position: {position}  |  Status: {status}")
+            if cooldown_long_counter > 0 or cooldown_short_counter > 0:
+                print(f"Cooldown: LONG={cooldown_long_counter} candles | SHORT={cooldown_short_counter} candles")
             print(f"Entry price: {entry_price}  |  Qty: {entry_qty:.4f}  |  Remaining: {remaining_qty:.4f}")
             print(f"Breakeven active: {breakeven_active}")
             print(f"PnL %: {pnl_pct:.2f}")
@@ -796,6 +933,11 @@ def main_loop():
                 print(f"SL: {sl_price:.5f}  |  TP1: {tp1_price:.5f}  |  TP2: {tp2_price:.5f}  |  TP3: {tp3_price:.5f}")
             print(f"EMA{ema_fast}: {df['ema_fast'].iloc[-1]:.5f}  |  EMA{ema_slow}: {df['ema_slow'].iloc[-1]:.5f}")
             print(f"SuperTrend: {st_direction}")
+            if ema_4h_fast is not None:
+                print(
+                    f"4H  EMA{ema_fast}: {ema_4h_fast:.5f}  |  EMA{ema_slow}: {ema_4h_slow:.5f}  "
+                    f"| 4H OK: LONG={ema_4h_long_ok} SHORT={ema_4h_short_ok}"
+                )
             print(f"Stoch RSI K: {stoch_k:.2f}  |  D: {stoch_d:.2f}  "
                   f"(LONG < {stoch_long_threshold:g}, SHORT > {stoch_short_threshold:g})")
             print(f"Signal now: LONG={long_signal} SHORT={short_signal}  "

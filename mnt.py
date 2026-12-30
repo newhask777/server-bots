@@ -5,85 +5,107 @@ from datetime import datetime
 import numpy as np
 import telebot
 import os
-import signal as trigger
 import sys
 
 
-# Bybit api tokens
+# ========== Bybit API tokens ==========
 API_KEY = 'XOT2sklYFvNGEFAakK'
 API_SECRET = 'vPUEhp2jsfIDJSgIq7I3fgOzy9rbCEXml8OE'
 
-# Telegram api tokens
+# ========== Telegram API tokens ==========
 TELEGRAM_BOT_TOKEN = '8968569374:AAGW76iTBj-dcA6hmQ3EgkO5pwbExNAuijA'
 TELEGRAM_CHAT_ID = '5650732610'
 
 bot = telebot.TeleBot(TELEGRAM_BOT_TOKEN)
-
 session = HTTP(api_key=API_KEY, api_secret=API_SECRET)
 
-# Position settings
+# ========== Symbol & timeframe ==========
 symbol = 'MNTUSDT'
-timeframe = 'D'   # 1D таймфрейм (Bybit: 'D' = daily)
-qty = 40
+timeframe_entry = '60'     # 1H   — EMA + trend alignment (Bybit: 60 = 1 hour)
+timeframe_trend  = '240'   # 4H   — SuperTrend + MACD (Bybit: 240 = 4 hours)
 
-# EMA params (1D)
+# ========== Position size ==========
+qty = 40  # base entry qty (USDT)
+
+# ========== EMA params (1H) ==========
 ema_fast = 25
 ema_slow = 50
 
-# Supertrend params (1D)
-st_lookback = 10
+# ========== SuperTrend params (4H) ==========
+st_lookback   = 10
 st_multiplier = 3
 
-# Stop loss %
-stop_loss_pct = -40.0
+# ========== MACD params (4H) ==========
+macd_fast   = 12
+macd_slow   = 26
+macd_signal = 9
 
-position = None
-status = None
-entry_price = None
-breakeven_active = False
+# ========== Take-profit ladder thresholds (% PnL) ==========
+TP1_PCT = 4.0    # first partial TP qty
+TP2_PCT = 8.0    # second partial TP qty
+TP3_PCT = 12.0    # final TP qty
 
-# Анти-вход на "старом" сигнале
+# ========== Stop-loss (% PnL) ==========
+stop_loss_pct = -90.0
+
+# ========== State ==========
+position          = None
+status            = None
+entry_price       = None
+breakeven_active  = False
+
+# Anti-reentry: after a position closes (TP/SL/BE/partial to zero),
+# block signals in the same direction until the opposite signal fires.
+last_closed_side  = None   # 'LONG' or 'SHORT' or None
+
 prev_long_signal  = False
 prev_short_signal = False
 first_iteration   = True
 
 
-# ---------- Данные ----------
-def get_historical_data():
-    resp = session.get_kline(category="linear", symbol=symbol, interval=timeframe, limit=200)
+# ╔═══════════════════════════════════════════════════════════╗
+# ║                       DATA FETCH                         ║
+# ╚═══════════════════════════════════════════════════════════╝
+
+def get_kline(interval: str, limit: int = 200) -> pd.DataFrame | None:
+    """Fetch klines for a given Bybit interval."""
+    resp = session.get_kline(
+        category="linear", symbol=symbol,
+        interval=interval, limit=limit
+    )
     if not resp or 'result' not in resp or 'list' not in resp['result']:
-        print("Error: No data received from API")
+        print(f"Error: No data for interval {interval}")
         return None
     df = pd.DataFrame(resp['result']['list'], columns=[
         'timestamp', 'open', 'high', 'low', 'close', 'volume', 'turnover'
     ])
-    df = df[::-1]
+    df = df[::-1].reset_index(drop=True)
     df['timestamp'] = pd.to_datetime(df['timestamp'].astype(int), unit='ms')
     for c in ['open', 'high', 'low', 'close', 'volume']:
         df[c] = df[c].astype(float)
     return df
 
 
-# ---------- Позиции / PnL ----------
-def get_current_position():
+# ╔═══════════════════════════════════════════════════════════╗
+# ║                   POSITION / PnL                         ║
+# ╚═══════════════════════════════════════════════════════════╝
+
+def get_current_position() -> str | None:
     try:
-        response = session.get_positions(category="linear", symbol=symbol)
-        positions = response.get('result', {}).get('list', [])
-        for pos in positions:
+        resp = session.get_positions(category="linear", symbol=symbol)
+        for pos in resp.get('result', {}).get('list', []):
             if float(pos.get('size', 0)) > 0:
                 return 'LONG' if pos['side'] == 'Buy' else 'SHORT'
         return None
     except Exception as e:
-        print(f"Position check error: {str(e)}")
+        print(f"Position check error: {e}")
         return None
 
 
-def get_position_size():
-    """Возвращает остаточный размер открытой позиции (0 если нет)."""
+def get_position_size() -> float:
     try:
-        response = session.get_positions(category="linear", symbol=symbol)
-        positions = response.get('result', {}).get('list', [])
-        for pos in positions:
+        resp = session.get_positions(category="linear", symbol=symbol)
+        for pos in resp.get('result', {}).get('list', []):
             size = float(pos.get('size', 0))
             if size > 0:
                 return size
@@ -93,165 +115,116 @@ def get_position_size():
         return 0.0
 
 
-def get_entry_price():
-    """Возвращает avgPrice открытой позиции или None."""
+def get_entry_price() -> float | None:
     try:
-        response = session.get_positions(category="linear", symbol=symbol)
-        positions = response.get('result', {}).get('list', [])
-        for pos in positions:
+        resp = session.get_positions(category="linear", symbol=symbol)
+        for pos in resp.get('result', {}).get('list', []):
             if float(pos.get('size', 0)) > 0:
                 return float(pos.get('avgPrice', 0))
         return None
     except Exception as e:
-        print(f"Entry price error: {str(e)}")
+        print(f"Entry price error: {e}")
         return None
 
 
-def get_unrealized_pnl_percentage():
+def get_unrealized_pnl_percentage() -> float:
     try:
-        response = session.get_positions(category="linear", symbol=symbol, settleCoin="USDT")
-        if response["retCode"] != 0:
-            raise Exception(f"Ошибка API: {response['retMsg']}")
-        positions = response["result"]["list"]
+        resp = session.get_positions(category="linear", symbol=symbol, settleCoin="USDT")
+        if resp.get("retCode") != 0:
+            print(f"PnL API error: {resp.get('retMsg')}")
+            return 0.0
+        positions = resp.get("result", {}).get("list", [])
         if not positions:
             return 0.0
         for pos in positions:
-            size = float(pos["size"])
+            size = float(pos.get("size", 0))
             if size == 0:
                 continue
-            unrealized_pnl = float(pos["unrealisedPnl"])
-            position_value = float(pos["positionValue"])
-            if position_value > 0:
-                return (unrealized_pnl / position_value) * 1000
+            upnl = float(pos.get("unrealisedPnl", 0))
+            pval = float(pos.get("positionValue", 0))
+            if pval > 0:
+                return (upnl / pval) * 100
         return 0.0
     except Exception as e:
-        print(f"Ошибка: {e}")
+        print(f"PnL error: {e}")
         return 0.0
 
 
-# ---------- Торговля ----------
-def execute_trade(signal):
+# ╔═══════════════════════════════════════════════════════════╗
+# ║                      TRADE EXEC                          ║
+# ╚═══════════════════════════════════════════════════════════╝
+
+def _base_params(reduce_only: bool = False) -> dict:
+    p = {
+        "category": "linear",
+        "symbol": symbol,
+        "orderType": "Market",
+        "qty": str(qty),
+        "timeInForce": "GTC",
+    }
+    if reduce_only:
+        p["reduceOnly"] = True
+    return p
+
+
+def execute_trade(signal: str):
     global position
-    try:
-        params = {
-            "category": "linear",
-            "symbol": symbol,
-            "orderType": "Market",
-            "qty": str(qty),
-            "timeInForce": "GTC"
-        }
-        if signal == 'BUY':
-            print(f"{datetime.now()} - BUY {qty} USDT")
-            session.place_order(**params, side="Buy")
-            position = 'LONG'
-        elif signal == 'SELL':
-            print(f"{datetime.now()} - SELL {qty} USDT")
-            session.place_order(**params, side="Sell")
-            position = 'SHORT'
-    except Exception as e:
-        print(f"Trade error: {str(e)}")
+    side = "Buy" if signal == 'BUY' else "Sell"
+    side_name = 'LONG' if signal == 'BUY' else 'SHORT'
+    print(f"{datetime.now()} - ENTER {side_name}  qty={qty}")
+    session.place_order(**_base_params(), side=side)
+    position = side_name
 
 
-def close_position(signal):
-    global position
-    try:
-        params = {
-            "category": "linear",
-            "symbol": symbol,
-            "orderType": "Market",
-            "qty": str(qty),
-            "timeInForce": "GTC",
-            "reduceOnly": True
-        }
-        if signal == 'BUY' and position == 'SHORT':
-            print(f"{datetime.now()} - CLOSE SHORT {qty} USDT")
-            session.place_order(**params, side="Buy")
-        elif signal == 'SELL' and position == 'LONG':
-            print(f"{datetime.now()} - CLOSE LONG {qty} USDT")
-            session.place_order(**params, side="Sell")
-    except Exception as e:
-        print(f"Close position error: {str(e)}")
+def close_position(signal: str):
+    """Close the *opposite* position.  signal='SELL' → close LONG; signal='BUY' → close SHORT."""
+    side = "Sell" if signal == 'SELL' else "Buy"
+    closing = 'LONG' if signal == 'SELL' else 'SHORT'
+    print(f"{datetime.now()} - CLOSE {closing}  qty={qty}")
+    session.place_order(**_base_params(reduce_only=True), side=side)
 
 
-def take_profit(qty_tp):
-    global position
-    try:
-        params = {
-            "category": "linear",
-            "symbol": symbol,
-            "orderType": "Market",
-            "qty": str(qty_tp),
-            "timeInForce": "GTC",
-            "reduceOnly": True
-        }
-        if position == 'LONG':
-            print(f"{datetime.now()} - TAKE PROFIT {qty_tp} USDT")
-            session.place_order(**params, side="Sell")
-        elif position == 'SHORT':
-            print(f"{datetime.now()} - TAKE PROFIT {qty_tp} USDT")
-            session.place_order(**params, side="Buy")
-    except Exception as e:
-        print(f"Take profit error: {str(e)}")
+def partial_tp(qty_tp: float, label: str = "TP"):
+    """Take profit on a portion of the open position."""
+    side = "Sell" if position == 'LONG' else "Buy"
+    print(f"{datetime.now()} - {label}  qty={qty_tp}")
+    params = _base_params(reduce_only=True)
+    params["qty"] = str(qty_tp)
+    session.place_order(**params, side=side)
 
 
-def stop_loss():
-    global position, status
-    try:
-        params = {
-            "category": "linear",
-            "symbol": symbol,
-            "orderType": "Market",
-            "qty": str(qty),
-            "timeInForce": "GTC",
-            "reduceOnly": True
-        }
-        if position == 'LONG':
-            print(f"{datetime.now()} - STOP LOSS {qty} USDT")
-            session.place_order(**params, side="Sell")
-        elif position == 'SHORT':
-            print(f"{datetime.now()} - STOP LOSS {qty} USDT")
-            session.place_order(**params, side="Buy")
-        status = None
-    except Exception as e:
-        print(f"Stop loss error: {str(e)}")
+# ╔═══════════════════════════════════════════════════════════╗
+# ║                    INDICATORS                            ║
+# ╚═══════════════════════════════════════════════════════════╝
 
-
-# ---------- EMA (1D) ----------
-def add_ema(df, fast=ema_fast, slow=ema_slow):
+def add_ema(df: pd.DataFrame, fast: int = ema_fast, slow: int = ema_slow) -> pd.DataFrame:
     df['ema_fast'] = df['close'].ewm(span=fast, adjust=False).mean()
     df['ema_slow'] = df['close'].ewm(span=slow, adjust=False).mean()
     return df
 
 
-def check_ema_cross(df):
-    """Свежее пересечение EMA на последнем баре 1D"""
-    if df is None or len(df) < 3:
-        return False, False
-    prev_fast = df['ema_fast'].iloc[-2]
-    prev_slow = df['ema_slow'].iloc[-2]
-    curr_fast = df['ema_fast'].iloc[-1]
-    curr_slow = df['ema_slow'].iloc[-1]
-
-    cross_up = prev_fast <= prev_slow and curr_fast > curr_slow
-    cross_down = prev_fast >= prev_slow and curr_fast < curr_slow
-    return cross_up, cross_down
+def ema_trend_is_up(df: pd.DataFrame) -> bool:
+    """EMA fast > EMA slow on the last bar?"""
+    return df['ema_fast'].iloc[-1] > df['ema_slow'].iloc[-1]
 
 
-# ---------- SuperTrend (1D) ----------
-def calculate_supertrend(high, low, close, lookback=10, multiplier=3):
-    high = pd.Series(high).astype(float)
-    low = pd.Series(low).astype(float)
+def calculate_supertrend(high, low, close,
+                         lookback: int = st_lookback,
+                         multiplier: int = st_multiplier):
+    """Returns (supertrend_series, uptrend_series, downtrend_series)."""
+    high  = pd.Series(high).astype(float)
+    low   = pd.Series(low).astype(float)
     close = pd.Series(close).astype(float)
 
     tr1 = high - low
     tr2 = abs(high - close.shift(1))
-    tr3 = abs(low - close.shift(1))
-    tr = pd.concat([tr1, tr2, tr3], axis=1).max(axis=1)
+    tr3 = abs(low  - close.shift(1))
+    tr  = pd.concat([tr1, tr2, tr3], axis=1).max(axis=1)
     atr = tr.ewm(span=lookback, adjust=False).mean()
 
-    hl_avg = (high + low) / 2
-    upper_band = hl_avg + multiplier * atr
-    lower_band = hl_avg - multiplier * atr
+    hl_avg      = (high + low) / 2
+    upper_band  = hl_avg + multiplier * atr
+    lower_band  = hl_avg - multiplier * atr
 
     final_upper = pd.Series(index=upper_band.index, dtype=float)
     final_lower = pd.Series(index=lower_band.index, dtype=float)
@@ -261,117 +234,143 @@ def calculate_supertrend(high, low, close, lookback=10, multiplier=3):
             final_upper.iloc[i] = upper_band.iloc[i]
             final_lower.iloc[i] = lower_band.iloc[i]
         else:
-            if (upper_band.iloc[i] < final_upper.iloc[i-1]) or (close.iloc[i-1] > final_upper.iloc[i-1]):
-                final_upper.iloc[i] = upper_band.iloc[i]
-            else:
-                final_upper.iloc[i] = final_upper.iloc[i-1]
-            if (lower_band.iloc[i] > final_lower.iloc[i-1]) or (close.iloc[i-1] < final_lower.iloc[i-1]):
-                final_lower.iloc[i] = lower_band.iloc[i]
-            else:
-                final_lower.iloc[i] = final_lower.iloc[i-1]
+            final_upper.iloc[i] = (
+                upper_band.iloc[i]
+                if (upper_band.iloc[i] < final_upper.iloc[i-1]) or
+                   (close.iloc[i-1] > final_upper.iloc[i-1])
+                else final_upper.iloc[i-1]
+            )
+            final_lower.iloc[i] = (
+                lower_band.iloc[i]
+                if (lower_band.iloc[i] > final_lower.iloc[i-1]) or
+                   (close.iloc[i-1] < final_lower.iloc[i-1])
+                else final_lower.iloc[i-1]
+            )
 
     supertrend = pd.Series(index=close.index, dtype=float)
     for i in range(len(supertrend)):
         if i == 0:
             supertrend.iloc[i] = final_upper.iloc[i]
+        elif supertrend.iloc[i-1] == final_upper.iloc[i-1]:
+            supertrend.iloc[i] = (
+                final_lower.iloc[i] if close.iloc[i] > final_upper.iloc[i]
+                else final_upper.iloc[i]
+            )
+        elif supertrend.iloc[i-1] == final_lower.iloc[i-1]:
+            supertrend.iloc[i] = (
+                final_upper.iloc[i] if close.iloc[i] < final_lower.iloc[i]
+                else final_lower.iloc[i]
+            )
         else:
-            if supertrend.iloc[i-1] == final_upper.iloc[i-1] and close.iloc[i] < final_upper.iloc[i]:
-                supertrend.iloc[i] = final_upper.iloc[i]
-            elif supertrend.iloc[i-1] == final_upper.iloc[i-1] and close.iloc[i] > final_upper.iloc[i]:
-                supertrend.iloc[i] = final_lower.iloc[i]
-            elif supertrend.iloc[i-1] == final_lower.iloc[i-1] and close.iloc[i] > final_lower.iloc[i]:
-                supertrend.iloc[i] = final_lower.iloc[i]
-            elif supertrend.iloc[i-1] == final_lower.iloc[i-1] and close.iloc[i] < final_lower.iloc[i]:
-                supertrend.iloc[i] = final_upper.iloc[i]
-            else:
-                supertrend.iloc[i] = supertrend.iloc[i-1]
+            supertrend.iloc[i] = supertrend.iloc[i-1]
 
-    uptrend = pd.Series(index=supertrend.index, dtype=float)
-    downtrend = pd.Series(index=supertrend.index, dtype=float)
-    for i in range(len(supertrend)):
-        if close.iloc[i] > supertrend.iloc[i]:
-            uptrend.iloc[i] = supertrend.iloc[i]
-            downtrend.iloc[i] = np.nan
-        else:
-            uptrend.iloc[i] = np.nan
-            downtrend.iloc[i] = supertrend.iloc[i]
-
+    uptrend   = pd.Series(np.where(close > supertrend, supertrend, np.nan), index=close.index)
+    downtrend = pd.Series(np.where(close < supertrend, supertrend, np.nan), index=close.index)
     return supertrend, uptrend, downtrend
 
 
-def get_supertrend_direction(df):
-    return 'GREEN' if df['close'].iloc[-1] > df['supertrend'].iloc[-1] else 'RED'
+def supertrend_is_green(df: pd.DataFrame) -> bool:
+    return df['close'].iloc[-1] > df['supertrend'].iloc[-1]
 
 
-# ---------- Telegram ----------
-def send_telegram_alert(df_1d, st_1d):
+def add_macd(df: pd.DataFrame,
+             fast: int = macd_fast,
+             slow: int = macd_slow,
+             signal: int = macd_signal) -> pd.DataFrame:
+    """Add MACD line, signal line, and histogram to the dataframe."""
+    ema_f = df['close'].ewm(span=fast, adjust=False).mean()
+    ema_s = df['close'].ewm(span=slow, adjust=False).mean()
+    df['macd_line']   = ema_f - ema_s
+    df['macd_signal'] = df['macd_line'].ewm(span=signal, adjust=False).mean()
+    df['macd_hist']   = df['macd_line'] - df['macd_signal']
+    return df
+
+
+def macd_is_bullish(df: pd.DataFrame) -> bool:
+    """MACD line > signal line → bullish (LONG bias)."""
+    return df['macd_line'].iloc[-1] > df['macd_signal'].iloc[-1]
+
+
+# ╔═══════════════════════════════════════════════════════════╗
+# ║                    TELEGRAM ALERT                        ║
+# ╚═══════════════════════════════════════════════════════════╝
+
+def send_telegram_alert(df_1h, df_4h):
     try:
-        message = (
+        msg = (
             f"📊 *Trade Signal*\n"
             f"Time: `{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}`\n"
             f"Symbol: *{symbol}*\n"
             f"Position: `{position}`\n"
-            f"Price: `{df_1d['close'].iloc[-1]:.5f}`\n"
-            f"1D EMA{ema_fast}: `{df_1d['ema_fast'].iloc[-1]:.5f}`\n"
-            f"1D EMA{ema_slow}: `{df_1d['ema_slow'].iloc[-1]:.5f}`\n"
-            f"1D SuperTrend: `{st_1d}`\n"
+            f"Price: `{df_1h['close'].iloc[-1]:.5f}`\n"
+            f"1H EMA{ema_fast}: `{df_1h['ema_fast'].iloc[-1]:.5f}`\n"
+            f"1H EMA{ema_slow}: `{df_1h['ema_slow'].iloc[-1]:.5f}`\n"
+            f"4H SuperTrend: `{'GREEN' if supertrend_is_green(df_4h) else 'RED'}`\n"
+            f"4H MACD line: `{df_4h['macd_line'].iloc[-1]:.5f}`\n"
+            f"4H MACD signal: `{df_4h['macd_signal'].iloc[-1]:.5f}`\n"
         )
-        bot.send_message(TELEGRAM_CHAT_ID, message, parse_mode='Markdown')
+        bot.send_message(TELEGRAM_CHAT_ID, msg, parse_mode='Markdown')
     except Exception as e:
         print(f"Telegram send error: {e}")
 
 
-# ---------- Основной цикл ----------
+# ╔═══════════════════════════════════════════════════════════╗
+# ║                    MAIN LOOP                             ║
+# ╚═══════════════════════════════════════════════════════════╝
+
 def main_loop():
     global position, status, entry_price, breakeven_active
-    global prev_long_signal, prev_short_signal, first_iteration
+    global prev_long_signal, prev_short_signal, first_iteration, last_closed_side
 
     position = get_current_position()
     print(f"Initial position: {position}")
-
     if position:
         entry_price = get_entry_price()
         print(f"Initial entry price: {entry_price}")
 
-    # --- Инициализация ---
     prev_long_signal  = False
     prev_short_signal = False
-    first_iteration   = True    # на первой итерации только синхронизируемся, без входа
+    first_iteration   = True
+    last_closed_side  = None  # reset on restart
 
     while True:
         try:
-            df_1d = get_historical_data()
+            # ── Fetch both timeframes ──
+            df_1h = get_kline(timeframe_entry, limit=200)
+            df_4h = get_kline(timeframe_trend, limit=200)
 
-            if df_1d is None:
+            if df_1h is None or df_4h is None:
                 time.sleep(5)
                 continue
 
-            # --- 1D: EMA + SuperTrend ---
-            df_1d = add_ema(df_1d, ema_fast, ema_slow)
-            cross_up_1d, cross_down_1d = check_ema_cross(df_1d)
+            # ── 1H: EMA ──
+            df_1h = add_ema(df_1h, ema_fast, ema_slow)
+            ema_up = ema_trend_is_up(df_1h)  # EMA25 > EMA50 on 1H
 
-            df_1d['supertrend'], df_1d['uptrend'], df_1d['downtrend'] = calculate_supertrend(
-                df_1d['high'], df_1d['low'], df_1d['close'], st_lookback, st_multiplier
+            # ── 4H: SuperTrend + MACD ──
+            df_4h['supertrend'], _, _ = calculate_supertrend(
+                df_4h['high'], df_4h['low'], df_4h['close'],
+                st_lookback, st_multiplier
             )
-            st_1d = get_supertrend_direction(df_1d)
+            st_green = supertrend_is_green(df_4h)
 
-            ema_trend_up   = df_1d['ema_fast'].iloc[-2] > df_1d['ema_slow'].iloc[-2]
-            ema_trend_down = df_1d['ema_fast'].iloc[-2] < df_1d['ema_slow'].iloc[-2]
+            df_4h = add_macd(df_4h)
+            macd_bull = macd_is_bullish(df_4h)  # MACD line > signal line
 
-            # --- Текущее состояние сигнала (без MACD) ---
-            long_signal  = ema_trend_up   and st_1d == 'GREEN'
-            short_signal = ema_trend_down and st_1d == 'RED'
+            # ── Composite signal ──
+            # LONG:  1H EMA trend up  +  4H SuperTrend GREEN  +  4H MACD bullish
+            # SHORT: 1H EMA trend down + 4H SuperTrend RED    +  4H MACD bearish
+            long_signal  =     ema_up and     st_green and     macd_bull
+            short_signal = not ema_up and not st_green and not macd_bull
 
-            # --- Синхронизация / детект перехода ---
+            # ── Detect new signal transition ──
             if first_iteration:
-                # На первом запуске только синхронизируемся — ждём нового перехода сигнала.
-                # Без MACD-креста "свежесть" сигнала на старте определить нельзя.
                 prev_long_signal  = long_signal
                 prev_short_signal = short_signal
                 new_long_transition  = False
                 new_short_transition = False
                 print(f"Startup sync: LONG={long_signal} SHORT={short_signal}. "
-                      f"Waiting for a new signal (no entry).")
+                      f"(1H EMA up={ema_up}, 4H ST green={st_green}, 4H MACD bull={macd_bull})")
                 first_iteration = False
             else:
                 new_long_transition  = long_signal  and not prev_long_signal
@@ -384,103 +383,141 @@ def main_loop():
             if position and entry_price is None:
                 entry_price = get_entry_price()
 
-            # ====== BREAKEVEN STOP (после второго TP) ======
+            # ═══════════════ BREAKEVEN STOP ═══════════════
             if breakeven_active and position and entry_price:
-                current_price = df_1d['close'].iloc[-1]
+                current_price = df_1h['close'].iloc[-1]
                 hit_be = (
                     (position == 'LONG'  and current_price <= entry_price) or
                     (position == 'SHORT' and current_price >= entry_price)
                 )
                 if hit_be:
+                    side_before_close = position   # LONG or SHORT
                     remaining = get_position_size()
                     print(f"{datetime.now()} - BREAKEVEN STOP @ {current_price:.5f} "
                           f"(entry {entry_price:.5f}, remaining {remaining})")
                     if remaining > 0:
-                        take_profit(remaining)
+                        partial_tp(remaining, "BE-STOP")
                     breakeven_active = False
                     entry_price      = None
                     status           = None
-                    send_telegram_alert(df_1d, st_1d)
+                    position         = None
+                    last_closed_side = side_before_close
+                    print(f"  → Anti-reentry: blocking {last_closed_side} signals "
+                          f"until opposite signal appears.")
+                    send_telegram_alert(df_1h, df_4h)
                     time.sleep(5)
                     continue
 
-            # ====== STOP LOSS ======
-            if position == 'LONG' and pnl <= stop_loss_pct:
-                stop_loss()
+            # ═══════════════ STOP LOSS ═══════════════
+            if position and pnl <= stop_loss_pct:
+                side_before_close = position
+                print(f"{datetime.now()} - STOP LOSS  PnL={pnl:.2f}%")
+                close_position('SELL' if position == 'LONG' else 'BUY')
+                position         = None
                 breakeven_active = False
                 entry_price      = None
-                send_telegram_alert(df_1d, st_1d)
-            elif position == 'SHORT' and pnl <= stop_loss_pct:
-                stop_loss()
-                breakeven_active = False
-                entry_price      = None
-                send_telegram_alert(df_1d, st_1d)
-
-            # ====== LONG (вход только по свежему переходу сигнала) ======
-            elif position != 'LONG' and new_long_transition:
-                close_position('SELL')
-                execute_trade('BUY')
                 status           = None
-                breakeven_active = False
-                entry_price      = get_entry_price()
-                send_telegram_alert(df_1d, st_1d)
+                last_closed_side = side_before_close
+                print(f"  → Anti-reentry: blocking {last_closed_side} signals "
+                      f"until opposite signal appears.")
+                send_telegram_alert(df_1h, df_4h)
+                time.sleep(5)
+                continue
 
-            elif position == 'LONG' and status is None and pnl >= 10.0:
-                take_profit(30)
-                status = 'FIRST_TAKE_PROFIT'
-                if entry_price is None:
-                    entry_price = get_entry_price()
-            elif position == 'LONG' and status == 'FIRST_TAKE_PROFIT' and pnl >= 15.0:
-                take_profit(7)
-                status = 'SECOND_TAKE_PROFIT'
-                if entry_price is None:
-                    entry_price = get_entry_price()
-                breakeven_active = True
-            elif position == 'LONG' and status == 'SECOND_TAKE_PROFIT' and pnl >= 30.0:
-                take_profit(3)
-                status           = None
-                breakeven_active = False
-                entry_price      = None
+            # ═══════════════ LONG ENTRY ═══════════════
+            if position != 'LONG' and new_long_transition:
+                if last_closed_side == 'LONG':
+                    print(f"  → Signal LONG ignored: last closed was LONG, "
+                          f"waiting for SHORT signal first.")
+                else:
+                    if position == 'SHORT':
+                        close_position('BUY')
+                    execute_trade('BUY')
+                    status           = None
+                    breakeven_active = False
+                    entry_price      = get_entry_price()
+                    last_closed_side = None   # reset: we entered the opposite side
+                    send_telegram_alert(df_1h, df_4h)
 
-            # ====== SHORT (вход только по свежему переходу сигнала) ======
-            elif position != 'SHORT' and new_short_transition:
-                close_position('BUY')
-                execute_trade('SELL')
-                status           = None
-                breakeven_active = False
-                entry_price      = get_entry_price()
-                send_telegram_alert(df_1d, st_1d)
+            # ═══════════════ LONG TP LADDER ═══════════════
+            elif position == 'LONG':
+                if status is None and pnl >= TP1_PCT:
+                    partial_tp(30, "TP1")
+                    status = 'FIRST_TP'
+                    if entry_price is None:
+                        entry_price = get_entry_price()
+                elif status == 'FIRST_TP' and pnl >= TP2_PCT:
+                    partial_tp(7, "TP2")
+                    status = 'SECOND_TP'
+                    if entry_price is None:
+                        entry_price = get_entry_price()
+                    breakeven_active = True
+                elif status == 'SECOND_TP' and pnl >= TP3_PCT:
+                    partial_tp(3, "TP3-FINAL")
+                    status           = None
+                    breakeven_active = False
+                    entry_price      = None
+                    position         = None
+                    last_closed_side = 'LONG'
+                    print(f"  → Anti-reentry: blocking LONG signals "
+                          f"until SHORT signal appears.")
 
-            elif position == 'SHORT' and status is None and pnl >= 10.0:
-                take_profit(30)
-                status = 'FIRST_TAKE_PROFIT'
-                if entry_price is None:
-                    entry_price = get_entry_price()
-            elif position == 'SHORT' and status == 'FIRST_TAKE_PROFIT' and pnl >= 15.0:
-                take_profit(7)
-                status = 'SECOND_TAKE_PROFIT'
-                if entry_price is None:
-                    entry_price = get_entry_price()
-                breakeven_active = True
-            elif position == 'SHORT' and status == 'SECOND_TAKE_PROFIT' and pnl >= 30.0:
-                take_profit(3)
-                status           = None
-                breakeven_active = False
-                entry_price      = None
+            # ═══════════════ SHORT ENTRY ═══════════════
+            if position != 'SHORT' and new_short_transition:
+                if last_closed_side == 'SHORT':
+                    print(f"  → Signal SHORT ignored: last closed was SHORT, "
+                          f"waiting for LONG signal first.")
+                else:
+                    if position == 'LONG':
+                        close_position('SELL')
+                    execute_trade('SELL')
+                    status           = None
+                    breakeven_active = False
+                    entry_price      = get_entry_price()
+                    last_closed_side = None   # reset: we entered the opposite side
+                    send_telegram_alert(df_1h, df_4h)
 
-            # ====== Вывод состояния ======
+            # ═══════════════ SHORT TP LADDER ═══════════════
+            elif position == 'SHORT':
+                if status is None and pnl >= TP1_PCT:
+                    partial_tp(30, "TP1")
+                    status = 'FIRST_TP'
+                    if entry_price is None:
+                        entry_price = get_entry_price()
+                elif status == 'FIRST_TP' and pnl >= 15.0:
+                    partial_tp(7, "TP2")
+                    status = 'SECOND_TP'
+                    if entry_price is None:
+                        entry_price = get_entry_price()
+                    breakeven_active = True
+                elif status == 'SECOND_TP' and pnl >= TP3_PCT:
+                    partial_tp(3, "TP3-FINAL")
+                    status           = None
+                    breakeven_active = False
+                    entry_price      = None
+                    position         = None
+                    last_closed_side = 'SHORT'
+                    print(f"  → Anti-reentry: blocking SHORT signals "
+                          f"until LONG signal appears.")
+
+            # ═══════════════ STATUS PRINT ═══════════════
             print(f"\n{datetime.now()}")
             print(f"Symbol: {symbol}")
-            print(f"Position: {position}")
-            print(f"Entry price: {entry_price}")
-            print(f"Breakeven active: {breakeven_active}")
-            print(f"PnL %: {pnl:.2f}")
-            print(f"1D cross_up: {cross_up_1d} | cross_down: {cross_down_1d}")
-            print(f"1D EMA{ema_fast}: {df_1d['ema_fast'].iloc[-1]:.5f} | EMA{ema_slow}: {df_1d['ema_slow'].iloc[-1]:.5f}")
-            print(f"1D SuperTrend: {st_1d}")
-            print(f"Signal now: LONG={long_signal} SHORT={short_signal} "
-                  f"| New: LONG={new_long_transition} SHORT={new_short_transition}")
-            print(f"Last close: {df_1d['close'].iloc[-1]:.5f}")
+            print(f"Position: {position}  |  Status: {status}")
+            print(f"Entry price: {entry_price}  |  Breakeven: {breakeven_active}")
+            print(f"PnL: {pnl:.2f}%")
+            print(f"1H Close: {df_1h['close'].iloc[-1]:.5f}  |  "
+                  f"EMA{ema_fast}: {df_1h['ema_fast'].iloc[-1]:.5f}  |  "
+                  f"EMA{ema_slow}: {df_1h['ema_slow'].iloc[-1]:.5f}  |  "
+                  f"EMA-up: {ema_up}")
+            print(f"4H Close: {df_4h['close'].iloc[-1]:.5f}  |  "
+                  f"ST: {'GREEN' if st_green else 'RED'}  |  "
+                  f"MACD line: {df_4h['macd_line'].iloc[-1]:.5f}  |  "
+                  f"MACD sig: {df_4h['macd_signal'].iloc[-1]:.5f}  |  "
+                  f"MACD bull: {macd_bull}")
+            print(f"Composite: LONG={long_signal} SHORT={short_signal}  |  "
+                  f"New: LONG={new_long_transition} SHORT={new_short_transition}")
+            print(f"Blocked side (anti-reentry): {last_closed_side}")
 
             time.sleep(5)
 
@@ -488,7 +525,7 @@ def main_loop():
             print("Strategy stopped by user")
             break
         except Exception as e:
-            print(f"Main loop error: {str(e)}")
+            print(f"Main loop error: {e}")
             time.sleep(1)
 
 
@@ -500,4 +537,4 @@ if __name__ == "__main__":
         print("Available balance:", balance['result']['list'][0]['coin'][0]['availableToWithdraw'])
         main_loop()
     except Exception as e:
-        print(f"Init failed: {str(e)}")
+        print(f"Init failed: {e}")
