@@ -4,8 +4,6 @@ import time
 from datetime import datetime
 import numpy as np
 import telebot
-import os
-import sys
 
 
 # ========== Bybit API tokens ==========
@@ -25,7 +23,7 @@ timeframe_entry = '60'     # 1H   — EMA + trend alignment (Bybit: 60 = 1 hour)
 timeframe_trend  = '240'   # 4H   — SuperTrend + MACD (Bybit: 240 = 4 hours)
 
 # ========== Position size ==========
-qty = 40  # base entry qty (USDT)
+qty = 40 # base entry qty (USDT)
 
 # ========== EMA params (1H) ==========
 ema_fast = 25
@@ -40,22 +38,18 @@ macd_fast   = 12
 macd_slow   = 26
 macd_signal = 9
 
-# ========== Take-profit ladder thresholds (% PnL) ==========
-TP1_PCT = 4.0    # first partial TP qty
-TP2_PCT = 8.0    # second partial TP qty
-TP3_PCT = 12.0    # final TP qty
+# ========== Take-profit (% PnL) ==========
+take_profit_pct = 4.0
 
 # ========== Stop-loss (% PnL) ==========
-stop_loss_pct = -90.0
+stop_loss_pct = -30.0
 
 # ========== State ==========
 position          = None
-status            = None
 entry_price       = None
-breakeven_active  = False
 
-# Anti-reentry: after a position closes (TP/SL/BE/partial to zero),
-# block signals in the same direction until the opposite signal fires.
+# Anti-reentry: after a position closes (TP/SL), block signals in the same direction
+# until the opposite signal fires.
 last_closed_side  = None   # 'LONG' or 'SHORT' or None
 
 prev_long_signal  = False
@@ -100,19 +94,6 @@ def get_current_position() -> str | None:
     except Exception as e:
         print(f"Position check error: {e}")
         return None
-
-
-def get_position_size() -> float:
-    try:
-        resp = session.get_positions(category="linear", symbol=symbol)
-        for pos in resp.get('result', {}).get('list', []):
-            size = float(pos.get('size', 0))
-            if size > 0:
-                return size
-        return 0.0
-    except Exception as e:
-        print(f"Position size error: {e}")
-        return 0.0
 
 
 def get_entry_price() -> float | None:
@@ -184,13 +165,11 @@ def close_position(signal: str):
     session.place_order(**_base_params(reduce_only=True), side=side)
 
 
-def partial_tp(qty_tp: float, label: str = "TP"):
-    """Take profit on a portion of the open position."""
+def close_full_position():
+    """Close the entire current position at market."""
     side = "Sell" if position == 'LONG' else "Buy"
-    print(f"{datetime.now()} - {label}  qty={qty_tp}")
-    params = _base_params(reduce_only=True)
-    params["qty"] = str(qty_tp)
-    session.place_order(**params, side=side)
+    print(f"{datetime.now()} - TAKE PROFIT — closing full {position} position")
+    session.place_order(**_base_params(reduce_only=True), side=side)
 
 
 # ╔═══════════════════════════════════════════════════════════╗
@@ -319,7 +298,7 @@ def send_telegram_alert(df_1h, df_4h):
 # ╚═══════════════════════════════════════════════════════════╝
 
 def main_loop():
-    global position, status, entry_price, breakeven_active
+    global position, entry_price
     global prev_long_signal, prev_short_signal, first_iteration, last_closed_side
 
     position = get_current_position()
@@ -383,40 +362,27 @@ def main_loop():
             if position and entry_price is None:
                 entry_price = get_entry_price()
 
-            # ═══════════════ BREAKEVEN STOP ═══════════════
-            if breakeven_active and position and entry_price:
-                current_price = df_1h['close'].iloc[-1]
-                hit_be = (
-                    (position == 'LONG'  and current_price <= entry_price) or
-                    (position == 'SHORT' and current_price >= entry_price)
-                )
-                if hit_be:
-                    side_before_close = position   # LONG or SHORT
-                    remaining = get_position_size()
-                    print(f"{datetime.now()} - BREAKEVEN STOP @ {current_price:.5f} "
-                          f"(entry {entry_price:.5f}, remaining {remaining})")
-                    if remaining > 0:
-                        partial_tp(remaining, "BE-STOP")
-                    breakeven_active = False
-                    entry_price      = None
-                    status           = None
-                    position         = None
-                    last_closed_side = side_before_close
-                    print(f"  → Anti-reentry: blocking {last_closed_side} signals "
-                          f"until opposite signal appears.")
-                    send_telegram_alert(df_1h, df_4h)
-                    time.sleep(5)
-                    continue
-
             # ═══════════════ STOP LOSS ═══════════════
             if position and pnl <= stop_loss_pct:
                 side_before_close = position
                 print(f"{datetime.now()} - STOP LOSS  PnL={pnl:.2f}%")
                 close_position('SELL' if position == 'LONG' else 'BUY')
                 position         = None
-                breakeven_active = False
                 entry_price      = None
-                status           = None
+                last_closed_side = side_before_close
+                print(f"  → Anti-reentry: blocking {last_closed_side} signals "
+                      f"until opposite signal appears.")
+                send_telegram_alert(df_1h, df_4h)
+                time.sleep(5)
+                continue
+
+            # ═══════════════ TAKE PROFIT ═══════════════
+            if position and pnl >= take_profit_pct:
+                side_before_close = position
+                print(f"{datetime.now()} - TAKE PROFIT  PnL={pnl:.2f}%  → closing full position")
+                close_full_position()
+                position         = None
+                entry_price      = None
                 last_closed_side = side_before_close
                 print(f"  → Anti-reentry: blocking {last_closed_side} signals "
                       f"until opposite signal appears.")
@@ -433,34 +399,9 @@ def main_loop():
                     if position == 'SHORT':
                         close_position('BUY')
                     execute_trade('BUY')
-                    status           = None
-                    breakeven_active = False
                     entry_price      = get_entry_price()
                     last_closed_side = None   # reset: we entered the opposite side
                     send_telegram_alert(df_1h, df_4h)
-
-            # ═══════════════ LONG TP LADDER ═══════════════
-            elif position == 'LONG':
-                if status is None and pnl >= TP1_PCT:
-                    partial_tp(30, "TP1")
-                    status = 'FIRST_TP'
-                    if entry_price is None:
-                        entry_price = get_entry_price()
-                elif status == 'FIRST_TP' and pnl >= TP2_PCT:
-                    partial_tp(7, "TP2")
-                    status = 'SECOND_TP'
-                    if entry_price is None:
-                        entry_price = get_entry_price()
-                    breakeven_active = True
-                elif status == 'SECOND_TP' and pnl >= TP3_PCT:
-                    partial_tp(3, "TP3-FINAL")
-                    status           = None
-                    breakeven_active = False
-                    entry_price      = None
-                    position         = None
-                    last_closed_side = 'LONG'
-                    print(f"  → Anti-reentry: blocking LONG signals "
-                          f"until SHORT signal appears.")
 
             # ═══════════════ SHORT ENTRY ═══════════════
             if position != 'SHORT' and new_short_transition:
@@ -471,40 +412,15 @@ def main_loop():
                     if position == 'LONG':
                         close_position('SELL')
                     execute_trade('SELL')
-                    status           = None
-                    breakeven_active = False
                     entry_price      = get_entry_price()
                     last_closed_side = None   # reset: we entered the opposite side
                     send_telegram_alert(df_1h, df_4h)
 
-            # ═══════════════ SHORT TP LADDER ═══════════════
-            elif position == 'SHORT':
-                if status is None and pnl >= TP1_PCT:
-                    partial_tp(30, "TP1")
-                    status = 'FIRST_TP'
-                    if entry_price is None:
-                        entry_price = get_entry_price()
-                elif status == 'FIRST_TP' and pnl >= TP2_PCT:
-                    partial_tp(7, "TP2")
-                    status = 'SECOND_TP'
-                    if entry_price is None:
-                        entry_price = get_entry_price()
-                    breakeven_active = True
-                elif status == 'SECOND_TP' and pnl >= TP3_PCT:
-                    partial_tp(3, "TP3-FINAL")
-                    status           = None
-                    breakeven_active = False
-                    entry_price      = None
-                    position         = None
-                    last_closed_side = 'SHORT'
-                    print(f"  → Anti-reentry: blocking SHORT signals "
-                          f"until LONG signal appears.")
-
             # ═══════════════ STATUS PRINT ═══════════════
             print(f"\n{datetime.now()}")
             print(f"Symbol: {symbol}")
-            print(f"Position: {position}  |  Status: {status}")
-            print(f"Entry price: {entry_price}  |  Breakeven: {breakeven_active}")
+            print(f"Position: {position}")
+            print(f"Entry price: {entry_price}")
             print(f"PnL: {pnl:.2f}%")
             print(f"1H Close: {df_1h['close'].iloc[-1]:.5f}  |  "
                   f"EMA{ema_fast}: {df_1h['ema_fast'].iloc[-1]:.5f}  |  "
