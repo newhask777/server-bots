@@ -130,7 +130,7 @@ first_iteration   = True
 # After closing a position, block re-entry in the SAME direction until:
 #   1) enough candles have passed (cooldown_candles), OR
 #   2) the EMA trend reversed + Stochastic RSI left the entry zone
-cooldown_candles = 3           # minimum candles to wait
+cooldown_candles = 10          # minimum candles to wait
 cooldown_long_counter  = 0     # candle count since last LONG exit
 cooldown_short_counter = 0     # candle count since last SHORT exit
 # For condition #2 we also need to detect:

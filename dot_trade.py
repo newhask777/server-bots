@@ -1,26 +1,29 @@
 # -*- coding: utf-8 -*-
 """
-Бот AVAXUSDT (Bybit linear).
+Бот SOLUSDT (Bybit linear) — версия с 4H MACD + кулдаун.
 
 Вход в LONG разрешён только при одновременном выполнении условий:
-  * EMA(25) выше EMA(50) по предыдущей свече;
-  * SuperTrend в восходящем режиме (GREEN);
-  * Stochastic RSI (%K) ниже 20.
+  * EMA(25) выше EMA(50) по предыдущей свече (1H);
+  * SuperTrend в восходящем режиме (GREEN) (1H);
+  * Stochastic RSI (%K) ниже 20 (1H);
+  * 4H MACD > Signal (линия MACD выше сигнальной).
 
 Вход в SHORT разрешён только при одновременном выполнении условий:
-  * EMA(25) ниже EMA(50) по предыдущей свече;
-  * SuperTrend в нисходящем режиме (RED);
-  * Stochastic RSI (%K) выше 80.
+  * EMA(25) ниже EMA(50) по предыдущей свече (1H);
+  * SuperTrend в нисходящем режиме (RED) (1H);
+  * Stochastic RSI (%K) выше 80 (1H);
+  * 4H MACD < Signal (линия MACD ниже сигнальной).
 
-Вход выполняется по свежему переходу полного сигнала, как и раньше.
+Вход выполняется по свежему переходу полного сигнала.
 Логика тейк-профитов, стоп-лосса и безубытка не изменена.
+После закрытия позиции — кулдаун 3 свечи в том же направлении.
 
 Перед запуском задайте переменные окружения (PowerShell):
   $env:BYBIT_API_KEY      = "..."
   $env:BYBIT_API_SECRET   = "..."
   $env:TELEGRAM_BOT_TOKEN = "..."
   $env:TELEGRAM_CHAT_ID   = "..."
-  python avaxusdt_stochrsi_bot.py
+  python solusdt_macd4h_bot.py
 
 ВАЖНО: ключи и токен, которые были вставлены в исходную переписку, считаются
 скомпрометированными. Перевыпустите ключи Bybit и токен Telegram-бота.
@@ -57,8 +60,9 @@ bot = telebot.TeleBot(TELEGRAM_BOT_TOKEN)
 session = HTTP(api_key=API_KEY, api_secret=API_SECRET)
 
 # Position settings
-symbol = 'DOTUSDT'
-timeframe = 60   # 60 минут (Bybit: 'D' = daily, '60' = 60 минут)
+symbol = 'SOLUSDT'
+timeframe = 60        # 1 час — сигналы входа
+timeframe_4h = 240    # 4 часа — MACD подтверждение
 qty = 50
 
 # EMA params
@@ -77,8 +81,19 @@ stoch_d_smooth = 3
 stoch_long_threshold = 20.0
 stoch_short_threshold = 80.0
 
+# MACD params (классические 12, 26, 9)
+macd_fast = 12
+macd_slow = 26
+macd_signal_smooth = 9
+
+# 4H MACD confirmation toggle
+macd_4h_enabled = True  # False — отключить проверку
+
 # Stop loss %
 stop_loss_pct = -40.0
+
+# Cooldown — защита от входа в том же направлении после закрытия позиции
+cooldown_candles = 3  # сколько свечей ждать
 
 position = None
 status = None
@@ -90,12 +105,32 @@ prev_long_signal  = False
 prev_short_signal = False
 first_iteration   = True
 
+# Cooldown counters
+cooldown_long_counter  = 0
+cooldown_short_counter = 0
+
 
 # ---------- Данные ----------
 def get_historical_data():
     resp = session.get_kline(category="linear", symbol=symbol, interval=timeframe, limit=200)
     if not resp or 'result' not in resp or 'list' not in resp['result']:
         print("Error: No data received from API")
+        return None
+    df = pd.DataFrame(resp['result']['list'], columns=[
+        'timestamp', 'open', 'high', 'low', 'close', 'volume', 'turnover'
+    ])
+    df = df[::-1]
+    df['timestamp'] = pd.to_datetime(df['timestamp'].astype(int), unit='ms')
+    for c in ['open', 'high', 'low', 'close', 'volume']:
+        df[c] = df[c].astype(float)
+    return df
+
+
+def get_4h_data():
+    """Получить 4-часовые свечи для MACD подтверждения."""
+    resp = session.get_kline(category="linear", symbol=symbol, interval=timeframe_4h, limit=100)
+    if not resp or 'result' not in resp or 'list' not in resp['result']:
+        print("Error: No 4H data received from API")
         return None
     df = pd.DataFrame(resp['result']['list'], columns=[
         'timestamp', 'open', 'high', 'low', 'close', 'volume', 'turnover'
@@ -280,6 +315,34 @@ def check_ema_cross(df):
     return cross_up, cross_down
 
 
+# ---------- MACD ----------
+def add_macd(df, fast=macd_fast, slow=macd_slow, signal_smooth=macd_signal_smooth):
+    """Добавляет столбцы macd, macd_signal, macd_hist в df."""
+    ema_f = df['close'].ewm(span=fast, adjust=False).mean()
+    ema_s = df['close'].ewm(span=slow, adjust=False).mean()
+    df['macd'] = ema_f - ema_s
+    df['macd_signal'] = df['macd'].ewm(span=signal_smooth, adjust=False).mean()
+    df['macd_hist'] = df['macd'] - df['macd_signal']
+    return df
+
+
+def macd_4h_confirmed(df_4h):
+    """
+    Возвращает (long_ok, short_ok):
+      - long_ok:  MACD > Signal (линия выше сигнальной → бычий тренд)
+      - short_ok: MACD < Signal (линия ниже сигнальной → медвежий тренд)
+    Если данных недостаточно — оба False.
+    """
+    if df_4h is None or len(df_4h) < 2:
+        return False, False
+    add_macd(df_4h)
+    curr_macd = df_4h['macd'].iloc[-1]
+    curr_signal = df_4h['macd_signal'].iloc[-1]
+    if pd.isna(curr_macd) or pd.isna(curr_signal):
+        return False, False
+    return bool(curr_macd > curr_signal), bool(curr_macd < curr_signal)
+
+
 # ---------- Stochastic RSI ----------
 def _wilder_rsi(close, length):
     """RSI Уайлдера: первый расчёт по SMA, далее рекурсивное сглаживание."""
@@ -406,20 +469,81 @@ def get_supertrend_direction(df):
     return 'GREEN' if df['close'].iloc[-1] > df['supertrend'].iloc[-1] else 'RED'
 
 
+# ---------- Cooldown (защита от входа в том же направлении) ----------
+def start_long_cooldown():
+    """Активировать кулдаун после закрытия LONG."""
+    global cooldown_long_counter
+    cooldown_long_counter = cooldown_candles
+    print(f"{datetime.now()} - Cooldown LONG started ({cooldown_candles} candles)")
+
+
+def start_short_cooldown():
+    """Активировать кулдаун после закрытия SHORT."""
+    global cooldown_short_counter
+    cooldown_short_counter = cooldown_candles
+    print(f"{datetime.now()} - Cooldown SHORT started ({cooldown_candles} candles)")
+
+
+def is_long_cooldown():
+    """Вернуть True, если LONG вход ещё заблокирован кулдауном."""
+    global cooldown_long_counter
+    if cooldown_long_counter <= 0:
+        return False
+    cooldown_long_counter -= 1
+    if cooldown_long_counter > 0:
+        return True
+    print(f"{datetime.now()} - Cooldown LONG ended")
+    return False
+
+
+def is_short_cooldown():
+    """Вернуть True, если SHORT вход ещё заблокирован кулдауном."""
+    global cooldown_short_counter
+    if cooldown_short_counter <= 0:
+        return False
+    cooldown_short_counter -= 1
+    if cooldown_short_counter > 0:
+        return True
+    print(f"{datetime.now()} - Cooldown SHORT ended")
+    return False
+
+
+# ---------- Сброс состояния позиции ----------
+def reset_position_state():
+    """Сбросить состояние + запустить кулдаун для закрытого направления."""
+    global position, status, entry_price, breakeven_active
+    closed_side = position
+    position = None
+    status = None
+    entry_price = None
+    breakeven_active = False
+    if closed_side == 'LONG':
+        start_long_cooldown()
+    elif closed_side == 'SHORT':
+        start_short_cooldown()
+
+
 # ---------- Telegram ----------
-def send_telegram_alert(df_1d, st_1d):
+def send_telegram_alert(df_1d, st_1d, macd_val=None, macd_sig=None):
     try:
         stoch_k = df_1d['stoch_rsi_k'].iloc[-1]
         stoch_d = df_1d['stoch_rsi_d'].iloc[-1]
+        macd_info = ""
+        if macd_val is not None and macd_sig is not None:
+            macd_info = (
+                f"4H MACD: `{macd_val:.5f}`\n"
+                f"4H Signal: `{macd_sig:.5f}`\n"
+            )
         message = (
             f"📊 *Trade Signal*\n"
             f"Time: `{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}`\n"
             f"Symbol: *{symbol}*\n"
             f"Position: `{position}`\n"
             f"Price: `{df_1d['close'].iloc[-1]:.5f}`\n"
-            f"1D EMA{ema_fast}: `{df_1d['ema_fast'].iloc[-1]:.5f}`\n"
-            f"1D EMA{ema_slow}: `{df_1d['ema_slow'].iloc[-1]:.5f}`\n"
-            f"1D SuperTrend: `{st_1d}`\n"
+            f"1H EMA{ema_fast}: `{df_1d['ema_fast'].iloc[-1]:.5f}`\n"
+            f"1H EMA{ema_slow}: `{df_1d['ema_slow'].iloc[-1]:.5f}`\n"
+            f"1H SuperTrend: `{st_1d}`\n"
+            + macd_info +
             f"Stoch RSI K: `{stoch_k:.2f}`\n"
             f"Stoch RSI D: `{stoch_d:.2f}`\n"
         )
@@ -432,6 +556,7 @@ def send_telegram_alert(df_1d, st_1d):
 def main_loop():
     global position, status, entry_price, breakeven_active
     global prev_long_signal, prev_short_signal, first_iteration
+    global cooldown_long_counter, cooldown_short_counter
 
     position = get_current_position()
     print(f"Initial position: {position}")
@@ -444,6 +569,8 @@ def main_loop():
     prev_long_signal  = False
     prev_short_signal = False
     first_iteration   = True    # на первой итерации только синхронизируемся, без входа
+    cooldown_long_counter  = 0
+    cooldown_short_counter = 0
 
     while True:
         try:
@@ -453,7 +580,7 @@ def main_loop():
                 time.sleep(5)
                 continue
 
-            # --- EMA + SuperTrend + Stochastic RSI ---
+            # --- EMA + SuperTrend + Stochastic RSI (1H) ---
             df_1d = add_ema(df_1d, ema_fast, ema_slow)
             cross_up_1d, cross_down_1d = check_ema_cross(df_1d)
 
@@ -476,13 +603,25 @@ def main_loop():
                 pd.notna(stoch_rsi_k) and stoch_rsi_k > stoch_short_threshold
             )
 
-            # --- Полный сигнал: текущие условия EMA/ST + Stochastic RSI ---
-            long_signal  = bool(ema_trend_up   and st_1d == 'GREEN' and stoch_long_ok)
-            short_signal = bool(ema_trend_down and st_1d == 'RED'   and stoch_short_ok)
+            # --- 4H MACD подтверждение ---
+            macd_4h_long_ok  = True
+            macd_4h_short_ok = True
+            macd_4h_val      = None
+            macd_4h_sig      = None
+            if macd_4h_enabled:
+                df_4h = get_4h_data()
+                macd_4h_long_ok, macd_4h_short_ok = macd_4h_confirmed(df_4h)
+                if df_4h is not None and len(df_4h) >= 2:
+                    if 'macd' in df_4h.columns:
+                        macd_4h_val = df_4h['macd'].iloc[-1]
+                        macd_4h_sig = df_4h['macd_signal'].iloc[-1]
+
+            # --- Полный сигнал: 1H (EMA + ST + StochRSI) + 4H MACD ---
+            long_signal  = bool(ema_trend_up   and st_1d == 'GREEN' and stoch_long_ok   and macd_4h_long_ok)
+            short_signal = bool(ema_trend_down and st_1d == 'RED'   and stoch_short_ok  and macd_4h_short_ok)
 
             # --- Синхронизация / детект перехода полного сигнала ---
             if first_iteration:
-                # На первом запуске только синхронизируемся — ждём нового перехода сигнала.
                 prev_long_signal  = long_signal
                 prev_short_signal = short_signal
                 new_long_transition  = False
@@ -495,6 +634,16 @@ def main_loop():
                 new_short_transition = short_signal and not prev_short_signal
                 prev_long_signal  = long_signal
                 prev_short_signal = short_signal
+
+            # --- Применить кулдаун к свежим переходам ---
+            if new_long_transition and is_long_cooldown():
+                print(f"{datetime.now()} - LONG signal blocked by cooldown "
+                      f"(counter={cooldown_long_counter + 1})")
+                new_long_transition = False
+            if new_short_transition and is_short_cooldown():
+                print(f"{datetime.now()} - SHORT signal blocked by cooldown "
+                      f"(counter={cooldown_short_counter + 1})")
+                new_short_transition = False
 
             pnl = get_unrealized_pnl_percentage() or 0.0
 
@@ -514,24 +663,20 @@ def main_loop():
                           f"(entry {entry_price:.5f}, remaining {remaining})")
                     if remaining > 0:
                         take_profit(remaining)
-                    breakeven_active = False
-                    entry_price      = None
-                    status           = None
-                    send_telegram_alert(df_1d, st_1d)
+                    reset_position_state()
+                    send_telegram_alert(df_1d, st_1d, macd_4h_val, macd_4h_sig)
                     time.sleep(5)
                     continue
 
             # ====== STOP LOSS ======
             if position == 'LONG' and pnl <= stop_loss_pct:
                 stop_loss()
-                breakeven_active = False
-                entry_price      = None
-                send_telegram_alert(df_1d, st_1d)
+                reset_position_state()
+                send_telegram_alert(df_1d, st_1d, macd_4h_val, macd_4h_sig)
             elif position == 'SHORT' and pnl <= stop_loss_pct:
                 stop_loss()
-                breakeven_active = False
-                entry_price      = None
-                send_telegram_alert(df_1d, st_1d)
+                reset_position_state()
+                send_telegram_alert(df_1d, st_1d, macd_4h_val, macd_4h_sig)
 
             # ====== LONG (вход только по свежему переходу полного сигнала) ======
             elif position != 'LONG' and new_long_transition:
@@ -540,7 +685,7 @@ def main_loop():
                 status           = None
                 breakeven_active = False
                 entry_price      = get_entry_price()
-                send_telegram_alert(df_1d, st_1d)
+                send_telegram_alert(df_1d, st_1d, macd_4h_val, macd_4h_sig)
 
             elif position == 'LONG' and status is None and pnl >= 4.0:
                 take_profit(35)
@@ -555,9 +700,7 @@ def main_loop():
                 breakeven_active = True
             elif position == 'LONG' and status == 'SECOND_TAKE_PROFIT' and pnl >= 12.0:
                 take_profit(5)
-                status           = None
-                breakeven_active = False
-                entry_price      = None
+                reset_position_state()
 
             # ====== SHORT (вход только по свежему переходу полного сигнала) ======
             elif position != 'SHORT' and new_short_transition:
@@ -566,7 +709,7 @@ def main_loop():
                 status           = None
                 breakeven_active = False
                 entry_price      = get_entry_price()
-                send_telegram_alert(df_1d, st_1d)
+                send_telegram_alert(df_1d, st_1d, macd_4h_val, macd_4h_sig)
 
             elif position == 'SHORT' and status is None and pnl >= 4.0:
                 take_profit(35)
@@ -574,27 +717,30 @@ def main_loop():
                 if entry_price is None:
                     entry_price = get_entry_price()
             elif position == 'SHORT' and status == 'FIRST_TAKE_PROFIT' and pnl >= 8.0:
-                take_profit(15)
+                take_profit(10)
                 status = 'SECOND_TAKE_PROFIT'
                 if entry_price is None:
                     entry_price = get_entry_price()
                 breakeven_active = True
             elif position == 'SHORT' and status == 'SECOND_TAKE_PROFIT' and pnl >= 12.0:
                 take_profit(5)
-                status           = None
-                breakeven_active = False
-                entry_price      = None
+                reset_position_state()
 
             # ====== Вывод состояния ======
             print(f"\n{datetime.now()}")
             print(f"Symbol: {symbol}")
-            print(f"Position: {position}")
+            print(f"Position: {position}  |  Status: {status}")
+            if cooldown_long_counter > 0 or cooldown_short_counter > 0:
+                print(f"Cooldown: LONG={cooldown_long_counter} candles | SHORT={cooldown_short_counter} candles")
             print(f"Entry price: {entry_price}")
             print(f"Breakeven active: {breakeven_active}")
             print(f"PnL %: {pnl:.2f}")
-            print(f"1D cross_up: {cross_up_1d} | cross_down: {cross_down_1d}")
-            print(f"1D EMA{ema_fast}: {df_1d['ema_fast'].iloc[-1]:.5f} | EMA{ema_slow}: {df_1d['ema_slow'].iloc[-1]:.5f}")
-            print(f"1D SuperTrend: {st_1d}")
+            print(f"1H cross_up: {cross_up_1d} | cross_down: {cross_down_1d}")
+            print(f"1H EMA{ema_fast}: {df_1d['ema_fast'].iloc[-1]:.5f} | EMA{ema_slow}: {df_1d['ema_slow'].iloc[-1]:.5f}")
+            print(f"1H SuperTrend: {st_1d}")
+            if macd_4h_val is not None:
+                print(f"4H MACD: {macd_4h_val:.5f} | Signal: {macd_4h_sig:.5f} "
+                      f"| LONG_OK={macd_4h_long_ok} SHORT_OK={macd_4h_short_ok}")
             print(f"Stoch RSI K: {stoch_rsi_k:.2f} | D: {stoch_rsi_d:.2f} "
                   f"(LONG < {stoch_long_threshold:g}, SHORT > {stoch_short_threshold:g})")
             print(f"Signal now: LONG={long_signal} SHORT={short_signal} "
