@@ -149,7 +149,7 @@ class Settings:
     fixed_qty: float = 0.0
     max_notional_mult: float = 1.0
     poll_seconds: float = 5.0
-    dry_run: bool = False
+    dry_run: bool = True
 
     @property
     def min_history(self) -> int:
@@ -410,8 +410,17 @@ class BybitClient:
     def __init__(self, api_key: Optional[str], api_secret: Optional[str],
                  settings: Settings, testnet: bool = False, demo: bool = False):
         self.settings = settings
-        self.http = HTTP(api_key=api_key, api_secret=api_secret,
-                         testnet=testnet, demo=demo)
+        # recv_window + retries let pybit handle 10006 rate-limit automatically
+        self.http = HTTP(
+            api_key=api_key,
+            api_secret=api_secret,
+            testnet=testnet,
+            demo=demo,
+            recv_window=10000,
+            max_retries=5,
+            retry_delay=2000,
+            retry_codes={10006},
+        )
 
     @staticmethod
     def _check(resp: dict) -> dict:
@@ -419,14 +428,41 @@ class BybitClient:
             raise RuntimeError(f"Bybit API error: {resp}")
         return resp["result"]
 
+    # ---- cached klines (avoids hitting kline endpoint every poll) ----
+    _kline_cache: list = None
+    _kline_fetched_at: float = 0.0
+    _kline_cache_ttl: float = 30.0  # max one kline fetch per 30 s
+
     def get_kline_rows(self) -> list:
+        """Return cached rows; may be empty if never fetched."""
+        return self._kline_cache if self._kline_cache is not None else []
+
+    def fetch_kline_rows(self) -> list:
+        """Fetch fresh klines from Bybit. Respects internal TTL to avoid
+        hammering the endpoint on every tick."""
+        now = time.monotonic()
+        if self._kline_cache is not None and (now - self._kline_fetched_at) < self._kline_cache_ttl:
+            return self._kline_cache
         resp = self.http.get_kline(category="linear", symbol=self.settings.symbol,
                                    interval=self.settings.interval,
                                    limit=self.settings.kline_limit)
         rows = self._check(resp).get("list", [])
         if not rows:
             raise RuntimeError("Bybit вернул пустой список свечей")
+        self._kline_cache = rows
+        self._kline_fetched_at = time.monotonic()
         return rows
+
+    def get_ticker_price(self) -> float:
+        """Lightweight: fetch only the last price via ticker.
+        Uses a separate, low-cost endpoint so the main kline endpoint is
+        called only when a new bar may have appeared."""
+        resp = self.http.get_tickers(category="linear", symbol=self.settings.symbol)
+        result = self._check(resp)
+        items = result.get("list", [])
+        if not items:
+            raise RuntimeError("Bybit ticker returned empty list")
+        return float(items[0]["lastPrice"])
 
     def fetch_position(self) -> Optional[dict]:
         """Текущая позиция по символу или None. Несколько позиций = ошибка."""
@@ -610,6 +646,8 @@ class TradingBot:
         self._last_block_alert = 0.0
         self._started = False
         self._last_bar_ts: Optional[int] = None
+        self._last_kline_ts: int = 0                 # last seen closed-bar timestamp (ms)
+        self._next_kline_fetch_after: float = 0.0    # monotonic deadline for next full fetch
         self._last_heartbeat = 0.0
 
     # ---------------- state file ----------------
@@ -952,19 +990,47 @@ class TradingBot:
 
     # ---------------- one iteration ----------------
     def tick(self) -> None:
-        rows = self.api.get_kline_rows()
+        # 1) Lightweight price — ticker, not full klines.
+        try:
+            live_price = self.api.get_ticker_price()
+        except Exception as exc:
+            LOG.warning("get_ticker_price failed: %s", exc)
+            return
+
+        # 2) Fetch full klines only when enough time passed or on first run.
+        #    On a 6h bar we do NOT need klines every 5 s — once per 30 s is plenty.
+        now_mono = time.monotonic()
+        need_full_fetch = (
+            self._next_kline_fetch_after <= now_mono
+            or self.snapshot is None
+        )
+        if need_full_fetch:
+            try:
+                rows = self.api.fetch_kline_rows()
+            except Exception as exc:
+                LOG.warning("fetch_kline_rows failed: %s", exc)
+                rows = self.api.get_kline_rows()   # fall back to cache
+            # Next full fetch in max(poll_seconds*2, 30) seconds.
+            self._next_kline_fetch_after = now_mono + max(self.settings.poll_seconds * 2, 30.0)
+        else:
+            rows = self.api.get_kline_rows()        # use cached
+
         if len(rows) < 2:
-            raise RuntimeError("Bybit вернул слишком мало свечей")
-        live_price = float(rows[0][4])
-        if not math.isfinite(live_price) or live_price <= 0:
-            raise RuntimeError(f"Некорректная текущая цена: {live_price!r}")
+            LOG.warning("Not enough kline rows (%d); retrying next cycle.", len(rows))
+            return
         latest_closed_ts = int(rows[1][0])
 
+        # 3) Recalculate indicators only when the closed bar actually changed.
         new_bar = False
-        if self.snapshot is None or latest_closed_ts != self.snapshot.bar_ts:
+        if latest_closed_ts != self._last_kline_ts:
+            self._last_kline_ts = latest_closed_ts
             closed = self._build_closed_frame(rows)
-            self.snapshot = compute_snapshot(closed, self.settings)
-            new_bar = self._started       # на первом расчёте только синхронизация
+            try:
+                self.snapshot = compute_snapshot(closed, self.settings)
+            except RuntimeError as exc:
+                LOG.warning("compute_snapshot failed: %s (history too short?)", exc)
+                return
+            new_bar = self._started       # first time through: sync only, no entry
             self._last_bar_ts = self.snapshot.bar_ts
             LOG.info("--- Closed bar %s ---", self.snapshot.bar_time)
             self._log_analysis()
