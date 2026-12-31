@@ -124,7 +124,7 @@ def get_unrealized_pnl_percentage() -> float:
             upnl = float(pos.get("unrealisedPnl", 0))
             pval = float(pos.get("positionValue", 0))
             if pval > 0:
-                return (upnl / pval) * 100
+                return (upnl / pval) * 1000
         return 0.0
     except Exception as e:
         print(f"PnL error: {e}")
