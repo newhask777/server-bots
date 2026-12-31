@@ -4,6 +4,7 @@ import time
 from datetime import datetime
 import numpy as np
 import telebot
+import os
 
 
 # ========== Bybit API tokens ==========
@@ -18,20 +19,24 @@ bot = telebot.TeleBot(TELEGRAM_BOT_TOKEN)
 session = HTTP(api_key=API_KEY, api_secret=API_SECRET)
 
 # ========== Symbol & timeframe ==========
-symbol = 'AAVEUSDT'
-timeframe_entry = '60'     # 1H   — EMA + trend alignment (Bybit: 60 = 1 hour)
-timeframe_trend  = '240'   # 4H   — SuperTrend + MACD (Bybit: 240 = 4 hours)
+symbol = 'AVAXUSDT'
+timeframe_entry = '60'     # 1H — EMA + trend alignment (Bybit: 60 = 1 hour)
+timeframe_trend  = '240'   # 4H — SuperTrend + MACD (Bybit: 240 = 4 hours)
+timeframe_daily  = 'D'     # 1D — trend direction filter (Bybit: D = 1 day)
 
 # ========== Position size ==========
 qty = 1 # base entry qty (USDT)
 
+# ========== 1D Trend Filter ==========
+ema_daily = 20  # 1D EMA20 — only LONG above, only SHORT below
+
 # ========== EMA params (1H) — v2: faster reaction ==========
-ema_fast = 20    # was 25 → 20 for quicker trend detection
+ema_fast = 20    # was 25 -> 20 for quicker trend detection
 ema_slow = 50
 
 # ========== SuperTrend params (4H) — v2: more sensitive ==========
-st_lookback   = 12   # was 10 → 12 for smoother ATR
-st_multiplier = 2.5  # was 3  → 2.5 for tighter bands
+st_lookback   = 12   # was 10 -> 12 for smoother ATR
+st_multiplier = 2.5  # was 3  -> 2.5 for tighter bands
 
 # ========== MACD params (4H) — unchanged ==========
 macd_fast   = 12
@@ -39,14 +44,15 @@ macd_slow   = 26
 macd_signal = 9
 
 # ========== Take-profit (% PnL) — v2: wider target ==========
-take_profit_pct = 5.0   # was 4.0 → 5.0 (backtest: 19/27 TP hits)
+take_profit_pct = 5.0   # was 4.0 -> 5.0 (backtest: 19/27 TP hits)
 
 # ========== Stop-loss (% PnL) — v2: tighter ==========
-stop_loss_pct = -12.0   # was -30.0 → -12.0 (backtest: 0 SL hits, safer)
+stop_loss_pct = -12.0   # was -30.0 -> -12.0 (backtest: 0 SL hits, safer)
 
 # ========== State ==========
 position          = None
 entry_price       = None
+trend_label       = '???'  # 'BULL (>EMA20)' or 'BEAR (<EMA20)'
 
 # Anti-reentry: after a position closes (TP/SL), block signals in the same direction
 # until the opposite signal fires.
@@ -132,6 +138,37 @@ def get_unrealized_pnl_percentage() -> float:
 
 
 # ╔═══════════════════════════════════════════════════════════╗
+# ║                  1D TREND FILTER                         ║
+# ╚═══════════════════════════════════════════════════════════╝
+
+def get_daily_trend() -> bool | None:
+    """
+    Fetch 1D candles and compute EMA20.
+    Returns True if close > EMA20 (bullish daily trend),
+            False if close < EMA20 (bearish),
+            None on API error.
+    """
+    try:
+        resp = session.get_kline(
+            category="linear", symbol=symbol,
+            interval=timeframe_daily, limit=200
+        )
+        if not resp or 'result' not in resp or 'list' not in resp['result']:
+            print("Daily trend: empty response")
+            return None
+        df = pd.DataFrame(resp['result']['list'], columns=[
+            'timestamp', 'open', 'high', 'low', 'close', 'volume', 'turnover'
+        ])
+        df = df[::-1].reset_index(drop=True)
+        df['close'] = df['close'].astype(float)
+        df['ema_daily'] = df['close'].ewm(span=ema_daily, adjust=False).mean()
+        return df['close'].iloc[-1] > df['ema_daily'].iloc[-1]
+    except Exception as e:
+        print(f"Daily trend fetch error: {e}")
+        return None
+
+
+# ╔═══════════════════════════════════════════════════════════╗
 # ║                      TRADE EXEC                          ║
 # ╚═══════════════════════════════════════════════════════════╝
 
@@ -158,7 +195,7 @@ def execute_trade(signal: str):
 
 
 def close_position(signal: str):
-    """Close the *opposite* position.  signal='SELL' → close LONG; signal='BUY' → close SHORT."""
+    """Close the *opposite* position. signal='SELL' -> close LONG; signal='BUY' -> close SHORT."""
     side = "Sell" if signal == 'SELL' else "Buy"
     closing = 'LONG' if signal == 'SELL' else 'SHORT'
     print(f"{datetime.now()} - CLOSE {closing}  qty={qty}")
@@ -266,7 +303,7 @@ def add_macd(df: pd.DataFrame,
 
 
 def macd_is_bullish(df: pd.DataFrame) -> bool:
-    """MACD line > signal line → bullish (LONG bias)."""
+    """MACD line > signal line -> bullish (LONG bias)."""
     return df['macd_line'].iloc[-1] > df['macd_signal'].iloc[-1]
 
 
@@ -278,12 +315,13 @@ def send_telegram_alert(df_1h, df_4h):
     try:
         pnl_str = f"{get_unrealized_pnl_percentage():.2f}%"
         msg = (
-            f"📊 *Trade Signal v2*\n"
+            f"📊 *v3 — 1D EMA{ema_daily} Filter*\n"
             f"Time: `{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}`\n"
             f"Symbol: *{symbol}*\n"
             f"Position: `{position}`\n"
             f"Price: `{df_1h['close'].iloc[-1]:.5f}`\n"
             f"PnL: `{pnl_str}`\n"
+            f"1D Trend: `{trend_label}`\n"
             f"1H EMA{ema_fast}: `{df_1h['ema_fast'].iloc[-1]:.5f}`\n"
             f"1H EMA{ema_slow}: `{df_1h['ema_slow'].iloc[-1]:.5f}`\n"
             f"4H SuperTrend: `{'GREEN' if supertrend_is_green(df_4h) else 'RED'}`\n"
@@ -301,7 +339,7 @@ def send_telegram_alert(df_1h, df_4h):
 # ╚═══════════════════════════════════════════════════════════╝
 
 def main_loop():
-    global position, entry_price
+    global position, entry_price, trend_label
     global prev_long_signal, prev_short_signal, first_iteration, last_closed_side
 
     position = get_current_position()
@@ -317,7 +355,15 @@ def main_loop():
 
     while True:
         try:
-            # ── Fetch both timeframes ──
+            # ── 1D Trend Filter ──
+            daily_trend_up = get_daily_trend()
+            if daily_trend_up is None:
+                print(f"{datetime.now()} - WARNING: Could not fetch 1D trend, retrying in 30s")
+                time.sleep(30)
+                continue
+            trend_label = f'BULL (>EMA{ema_daily})' if daily_trend_up else f'BEAR (<EMA{ema_daily})'
+
+            # ── Fetch 1H + 4H ──
             df_1h = get_kline(timeframe_entry, limit=200)
             df_4h = get_kline(timeframe_trend, limit=200)
 
@@ -339,11 +385,15 @@ def main_loop():
             df_4h = add_macd(df_4h)
             macd_bull = macd_is_bullish(df_4h)  # MACD line > signal line
 
-            # ── Composite signal ──
-            # LONG:  1H EMA trend up  +  4H SuperTrend GREEN  +  4H MACD bullish
-            # SHORT: 1H EMA trend down + 4H SuperTrend RED    +  4H MACD bearish
-            long_signal  =     ema_up and     st_green and     macd_bull
-            short_signal = not ema_up and not st_green and not macd_bull
+            # ── Raw composite signal (1H + 4H only) ──
+            raw_long  =     ema_up and     st_green and     macd_bull
+            raw_short = not ema_up and not st_green and not macd_bull
+
+            # ── Apply 1D Trend Filter ──
+            # LONG  only when 1D > EMA20 (bullish daily trend)
+            # SHORT only when 1D < EMA20 (bearish daily trend)
+            long_signal  = raw_long  and daily_trend_up
+            short_signal = raw_short and not daily_trend_up
 
             # ── Detect new signal transition ──
             if first_iteration:
@@ -351,7 +401,9 @@ def main_loop():
                 prev_short_signal = short_signal
                 new_long_transition  = False
                 new_short_transition = False
-                print(f"Startup sync: LONG={long_signal} SHORT={short_signal}. "
+                print(f"Startup sync: 1D={trend_label} | "
+                      f"LONG={long_signal} SHORT={short_signal}. "
+                      f"(Raw: LONG={raw_long} SHORT={raw_short}) "
                       f"(1H EMA up={ema_up}, 4H ST green={st_green}, 4H MACD bull={macd_bull})")
                 first_iteration = False
             else:
@@ -373,7 +425,7 @@ def main_loop():
                 position         = None
                 entry_price      = None
                 last_closed_side = side_before_close
-                print(f"  → Anti-reentry: blocking {last_closed_side} signals "
+                print(f"  -> Anti-reentry: blocking {last_closed_side} signals "
                       f"until opposite signal appears.")
                 send_telegram_alert(df_1h, df_4h)
                 time.sleep(5)
@@ -382,12 +434,12 @@ def main_loop():
             # ═══════════════ TAKE PROFIT ═══════════════
             if position and pnl >= take_profit_pct:
                 side_before_close = position
-                print(f"{datetime.now()} - TAKE PROFIT  PnL={pnl:.2f}%  → closing full position")
+                print(f"{datetime.now()} - TAKE PROFIT  PnL={pnl:.2f}%  -> closing full position")
                 close_full_position()
                 position         = None
                 entry_price      = None
                 last_closed_side = side_before_close
-                print(f"  → Anti-reentry: blocking {last_closed_side} signals "
+                print(f"  -> Anti-reentry: blocking {last_closed_side} signals "
                       f"until opposite signal appears.")
                 send_telegram_alert(df_1h, df_4h)
                 time.sleep(5)
@@ -396,7 +448,7 @@ def main_loop():
             # ═══════════════ LONG ENTRY ═══════════════
             if position != 'LONG' and new_long_transition:
                 if last_closed_side == 'LONG':
-                    print(f"  → Signal LONG ignored: last closed was LONG, "
+                    print(f"  -> Signal LONG ignored: last closed was LONG, "
                           f"waiting for SHORT signal first.")
                 else:
                     if position == 'SHORT':
@@ -409,7 +461,7 @@ def main_loop():
             # ═══════════════ SHORT ENTRY ═══════════════
             if position != 'SHORT' and new_short_transition:
                 if last_closed_side == 'SHORT':
-                    print(f"  → Signal SHORT ignored: last closed was SHORT, "
+                    print(f"  -> Signal SHORT ignored: last closed was SHORT, "
                           f"waiting for LONG signal first.")
                 else:
                     if position == 'LONG':
@@ -420,7 +472,8 @@ def main_loop():
                     send_telegram_alert(df_1h, df_4h)
 
             # ═══════════════ STATUS PRINT ═══════════════
-            print(f"\n{datetime.now()}")
+            print(f"\n{datetime.now()}  1D: {trend_label}")
+            print(f"{'='*50}")
             print(f"Symbol: {symbol}")
             print(f"Position: {position}")
             print(f"Entry price: {entry_price}")
@@ -435,7 +488,8 @@ def main_loop():
                   f"MACD sig: {df_4h['macd_signal'].iloc[-1]:.5f}  |  "
                   f"MACD bull: {macd_bull}")
             print(f"Composite: LONG={long_signal} SHORT={short_signal}  |  "
-                  f"New: LONG={new_long_transition} SHORT={new_short_transition}")
+                  f"New: LONG={new_long_transition} SHORT={new_short_transition}  |  "
+                  f"Raw: LONG={raw_long} SHORT={raw_short}")
             print(f"Blocked side (anti-reentry): {last_closed_side}")
 
             time.sleep(5)
@@ -449,17 +503,35 @@ def main_loop():
 
 
 if __name__ == "__main__":
+    # Load .env if exists
+    try:
+        from dotenv import load_dotenv
+        load_dotenv()
+        if os.getenv('API_KEY'): API_KEY = os.getenv('API_KEY')
+        if os.getenv('API_SECRET'): API_SECRET = os.getenv('API_SECRET')
+        if os.getenv('TELEGRAM_BOT_TOKEN'): TELEGRAM_BOT_TOKEN = os.getenv('TELEGRAM_BOT_TOKEN')
+        if os.getenv('TELEGRAM_CHAT_ID'): TELEGRAM_CHAT_ID = os.getenv('TELEGRAM_CHAT_ID')
+        session = HTTP(api_key=API_KEY, api_secret=API_SECRET)
+    except ImportError:
+        pass  # python-dotenv not installed, using hardcoded keys
+
+    trend_label = '???'
     try:
         print("=" * 60)
-        print("  STRATEGY v2 — Optimized Parameters")
+        print("  STRATEGY v3 — 1D EMA20 Trend Filter")
+        print(f"  1D Filter: LONG only > EMA{ema_daily}, SHORT only < EMA{ema_daily}")
         print(f"  TP=+{take_profit_pct}%  |  SL={stop_loss_pct}%")
         print(f"  EMA {ema_fast}/{ema_slow}  |  ST ({st_lookback},{st_multiplier})")
         print(f"  MACD ({macd_fast},{macd_slow},{macd_signal})")
         print("=" * 60)
         print("Testing connection...")
-        balance = session.get_wallet_balance(accountType="UNIFIED")
-        print("Balance check successful!")
-        print("Available balance:", balance['result']['list'][0]['coin'][0]['availableToWithdraw'])
+        try:
+            balance = session.get_wallet_balance(accountType="UNIFIED")
+            print("Balance check successful!")
+            print("Available balance:", balance['result']['list'][0]['coin'][0]['availableToWithdraw'])
+        except Exception:
+            print("Balance check skipped (API key may be restricted)")
+        print(f"Daily trend: {trend_label}")
         main_loop()
     except Exception as e:
         print(f"Init failed: {e}")
