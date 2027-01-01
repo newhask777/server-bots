@@ -26,8 +26,8 @@ timeframe_trend  = '240'   # 4H   — SuperTrend + MACD (Bybit: 240 = 4 hours)
 qty = 1 # base entry qty (USDT)
 
 # ========== EMA params (1H) — v2: faster reaction ==========
-ema_fast = 20    # was 25 → 20 for quicker trend detection
-ema_slow = 50
+ema_fast = 7    # was 25 → 20 for quicker trend detection
+ema_slow = 20
 
 # ========== SuperTrend params (4H) — v2: more sensitive ==========
 st_lookback   = 12   # was 10 → 12 for smoother ATR

@@ -31,8 +31,8 @@ qty = 1 # base entry qty (USDT)
 ema_daily = 20  # 1D EMA20 — only LONG above, only SHORT below
 
 # ========== EMA params (1H) — v2: faster reaction ==========
-ema_fast = 20    # was 25 -> 20 for quicker trend detection
-ema_slow = 50
+ema_fast = 7    # was 25 -> 20 for quicker trend detection
+ema_slow = 20
 
 # ========== SuperTrend params (4H) — v2: more sensitive ==========
 st_lookback   = 12   # was 10 -> 12 for smoother ATR
