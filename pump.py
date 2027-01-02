@@ -15,6 +15,8 @@ from datetime import datetime
 import numpy as np
 import telebot
 
+# type V2 RAW
+
 
 # ========== Bybit API tokens ==========
 API_KEY = 'XOT2sklYFvNGEFAakK'

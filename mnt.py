@@ -16,6 +16,9 @@ import numpy as np
 import telebot
 
 
+# type V2 RAW + partial take
+
+
 # ========== Bybit API tokens ==========
 API_KEY = 'XOT2sklYFvNGEFAakK'
 API_SECRET = 'vPUEhp2jsfIDJSgIq7I3fgOzy9rbCEXml8OE'

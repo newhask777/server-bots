@@ -5,6 +5,7 @@ from datetime import datetime
 import numpy as np
 import telebot
 
+# type V2 RAW
 
 # ========== Bybit API tokens ==========
 API_KEY = '4du8yGi9iQTDgWmaag'
@@ -42,7 +43,7 @@ macd_signal = 9
 take_profit_pct = 5.0   # was 4.0 → 5.0 (backtest: 19/27 TP hits)
 
 # ========== Stop-loss (% PnL) — v2: tighter ==========
-stop_loss_pct = -12.0   # was -30.0 → -12.0 (backtest: 0 SL hits, safer)
+stop_loss_pct = -30.0   # was -30.0 → -12.0 (backtest: 0 SL hits, safer)
 
 # ========== State ==========
 position          = None
