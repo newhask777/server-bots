@@ -4,18 +4,8 @@ import time
 from datetime import datetime
 import numpy as np
 import telebot
-import os
-import sys
 
-
-# ========== Bybit API tokens ==========import pandas as pd
-from pybit.unified_trading import HTTP
-import time
-from datetime import datetime
-import numpy as np
-import telebot
-
-# type V2 + partial take
+# type V2 RAW + partial take — MINIMAL FIX: 1-bar MACD confirmation + fresh cross gate
 
 # ========== Bybit API tokens ==========
 API_KEY = 'XOT2sklYFvNGEFAakK'
@@ -30,8 +20,8 @@ session = HTTP(api_key=API_KEY, api_secret=API_SECRET)
 
 # ========== Symbol & timeframe ==========
 symbol = 'XRPUSDT'
-timeframe_entry = '60'     # 1H   — EMA + trend alignment (Bybit: 60 = 1 hour)
-timeframe_trend  = '240'   # 4H   — SuperTrend + MACD (Bybit: 240 = 4 hours)
+timeframe_entry = '60'    # 1H   — EMA + trend alignment
+timeframe_trend  = '240'  # 4H   — SuperTrend + MACD
 
 # ========== Position size ==========
 qty = 12  # base entry qty (USDT)
@@ -49,10 +39,13 @@ macd_fast   = 12
 macd_slow   = 26
 macd_signal = 9
 
+# ========== ★ MACD confirmation: 1 bar on 4H ★ ==========
+MACD_CONFIRMATION_BARS = 1  # MACD must be on this side for N bars before entry
+
 # ========== Take-profit ladder thresholds (% PnL) ==========
-TP1_PCT = 4.0    # first partial TP qty
-TP2_PCT = 8.0    # second partial TP qty
-TP3_PCT = 12.0    # final TP qty
+TP1_PCT = 4.0
+TP2_PCT = 8.0
+TP3_PCT = 12.0
 
 # ========== Stop-loss (% PnL) ==========
 stop_loss_pct = -30.0
@@ -63,8 +56,6 @@ status            = None
 entry_price       = None
 breakeven_active  = False
 
-# Anti-reentry: after a position closes (TP/SL/BE/partial to zero),
-# block signals in the same direction until the opposite signal fires.
 last_closed_side  = None   # 'LONG' or 'SHORT' or None
 
 prev_long_signal  = False
@@ -186,7 +177,7 @@ def execute_trade(signal: str):
 
 
 def close_position(signal: str):
-    """Close the *opposite* position.  signal='SELL' → close LONG; signal='BUY' → close SHORT."""
+    """Close the *opposite* position. signal='SELL' → close LONG; signal='BUY' → close SHORT."""
     side = "Sell" if signal == 'SELL' else "Buy"
     closing = 'LONG' if signal == 'SELL' else 'SHORT'
     print(f"{datetime.now()} - CLOSE {closing}  qty={qty}")
@@ -300,6 +291,44 @@ def macd_is_bullish(df: pd.DataFrame) -> bool:
     return df['macd_line'].iloc[-1] > df['macd_signal'].iloc[-1]
 
 
+# ★ NEW ─────────────────────────────────────────────────────
+def macd_confirmed_bullish(df: pd.DataFrame, bars: int = MACD_CONFIRMATION_BARS) -> bool:
+    """MACD line > signal for the last N closed bars."""
+    if len(df) < bars:
+        return False
+    for i in range(1, bars + 1):
+        if df['macd_line'].iloc[-i] <= df['macd_signal'].iloc[-i]:
+            return False
+    return True
+
+
+def macd_confirmed_bearish(df: pd.DataFrame, bars: int = MACD_CONFIRMATION_BARS) -> bool:
+    """MACD line < signal for the last N closed bars."""
+    if len(df) < bars:
+        return False
+    for i in range(1, bars + 1):
+        if df['macd_line'].iloc[-i] >= df['macd_signal'].iloc[-i]:
+            return False
+    return True
+
+
+def macd_just_crossed_up(df: pd.DataFrame) -> bool:
+    """Cross happened between bar[-2] (<= signal) and bar[-1] (> signal)."""
+    if len(df) < 3:
+        return macd_is_bullish(df)
+    return (df['macd_line'].iloc[-1] > df['macd_signal'].iloc[-1] and
+            df['macd_line'].iloc[-2] <= df['macd_signal'].iloc[-2])
+
+
+def macd_just_crossed_down(df: pd.DataFrame) -> bool:
+    """Cross happened between bar[-2] (>= signal) and bar[-1] (< signal)."""
+    if len(df) < 3:
+        return not macd_is_bullish(df)
+    return (df['macd_line'].iloc[-1] < df['macd_signal'].iloc[-1] and
+            df['macd_line'].iloc[-2] >= df['macd_signal'].iloc[-2])
+# ─────────────────────────────────────────────────────────
+
+
 # ╔═══════════════════════════════════════════════════════════╗
 # ║                    TELEGRAM ALERT                        ║
 # ╚═══════════════════════════════════════════════════════════╝
@@ -307,7 +336,7 @@ def macd_is_bullish(df: pd.DataFrame) -> bool:
 def send_telegram_alert(df_1h, df_4h):
     try:
         msg = (
-            f"📊 *Trade Signal*\n"
+            f"\U0001F4CA *Trade Signal*\n"
             f"Time: `{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}`\n"
             f"Symbol: *{symbol}*\n"
             f"Position: `{position}`\n"
@@ -328,6 +357,7 @@ def send_telegram_alert(df_1h, df_4h):
 # ╚═══════════════════════════════════════════════════════════╝
 
 def main_loop():
+
     global position, status, entry_price, breakeven_active
     global prev_long_signal, prev_short_signal, first_iteration, last_closed_side
 
@@ -340,11 +370,11 @@ def main_loop():
     prev_long_signal  = False
     prev_short_signal = False
     first_iteration   = True
-    last_closed_side  = None  # reset on restart
+    last_closed_side  = None
 
     while True:
         try:
-            # ── Fetch both timeframes ──
+           # ─ Fetch both timeframes ─
             df_1h = get_kline(timeframe_entry, limit=200)
             df_4h = get_kline(timeframe_trend, limit=200)
 
@@ -352,9 +382,9 @@ def main_loop():
                 time.sleep(5)
                 continue
 
-            # ── 1H: EMA ──
+            # ── 1H: EMA ─
             df_1h = add_ema(df_1h, ema_fast, ema_slow)
-            ema_up = ema_trend_is_up(df_1h)  # EMA25 > EMA50 on 1H
+            ema_up = ema_trend_is_up(df_1h)
 
             # ── 4H: SuperTrend + MACD ──
             df_4h['supertrend'], _, _ = calculate_supertrend(
@@ -364,13 +394,21 @@ def main_loop():
             st_green = supertrend_is_green(df_4h)
 
             df_4h = add_macd(df_4h)
-            macd_bull = macd_is_bullish(df_4h)  # MACD line > signal line
 
-            # ── Composite signal ──
-            # LONG:  1H EMA trend up  +  4H SuperTrend GREEN  +  4H MACD bullish
-            # SHORT: 1H EMA trend down + 4H SuperTrend RED    +  4H MACD bearish
-            long_signal  =     ema_up and     st_green and     macd_bull
-            short_signal = not ema_up and not st_green and not macd_bull
+            # ── Raw MACD (for display) ──
+            macd_bull = macd_is_bullish(df_4h)
+
+            # ★★★ CONFIRMED MACD (1 bar) ★★★
+            macd_bull_confirmed = macd_confirmed_bullish(df_4h)
+            macd_bear_confirmed = macd_confirmed_bearish(df_4h)
+
+            # ★★★ Did MACD just cross on the latest bar? ★★★
+            macd_cross_up   = macd_just_crossed_up(df_4h)
+            macd_cross_down = macd_just_crossed_down(df_4h)
+
+            # ── Composite signal — with CONFIRMED MACD ─
+            long_signal  =     ema_up and     st_green and     macd_bull_confirmed
+            short_signal = not ema_up and not st_green and     macd_bear_confirmed
 
             # ── Detect new signal transition ──
             if first_iteration:
@@ -379,13 +417,20 @@ def main_loop():
                 new_long_transition  = False
                 new_short_transition = False
                 print(f"Startup sync: LONG={long_signal} SHORT={short_signal}. "
-                      f"(1H EMA up={ema_up}, 4H ST green={st_green}, 4H MACD bull={macd_bull})")
+                      f"(1H EMA up={ema_up}, 4H ST green={st_green}, "
+                      f"4H MACD raw={macd_bull} conf_bull={macd_bull_confirmed} "
+                      f"conf_bear={macd_bear_confirmed}, "
+                      f"cross_up={macd_cross_up} cross_down={macd_cross_down})")
                 first_iteration = False
             else:
                 new_long_transition  = long_signal  and not prev_long_signal
                 new_short_transition = short_signal and not prev_short_signal
                 prev_long_signal  = long_signal
                 prev_short_signal = short_signal
+
+            # ★★★ Only enter if MACD cross is FRESH (just happened on latest bar) ★★★
+            new_long_transition  = new_long_transition and macd_cross_up
+            new_short_transition = new_short_transition and macd_cross_down
 
             pnl = get_unrealized_pnl_percentage() or 0.0
 
@@ -400,7 +445,7 @@ def main_loop():
                     (position == 'SHORT' and current_price >= entry_price)
                 )
                 if hit_be:
-                    side_before_close = position   # LONG or SHORT
+                    side_before_close = position
                     remaining = get_position_size()
                     print(f"{datetime.now()} - BREAKEVEN STOP @ {current_price:.5f} "
                           f"(entry {entry_price:.5f}, remaining {remaining})")
@@ -417,7 +462,7 @@ def main_loop():
                     time.sleep(5)
                     continue
 
-            # ═══════════════ STOP LOSS ═══════════════
+            # ════════════════ STOP LOSS �═══════════════
             if position and pnl <= stop_loss_pct:
                 side_before_close = position
                 print(f"{datetime.now()} - STOP LOSS  PnL={pnl:.2f}%")
@@ -433,7 +478,7 @@ def main_loop():
                 time.sleep(5)
                 continue
 
-            # ═══════════════ LONG ENTRY ═══════════════
+            # �═══════════════ LONG ENTRY �═══════════════
             if position != 'LONG' and new_long_transition:
                 if last_closed_side == 'LONG':
                     print(f"  → Signal LONG ignored: last closed was LONG, "
@@ -445,11 +490,12 @@ def main_loop():
                     status           = None
                     breakeven_active = False
                     entry_price      = get_entry_price()
-                    last_closed_side = None   # reset: we entered the opposite side
+                    last_closed_side = None
                     send_telegram_alert(df_1h, df_4h)
 
-            # ═══════════════ LONG TP LADDER ═══════════════
+            # ═══════════════ LONG TP LADDER �═══════════════
             elif position == 'LONG':
+
                 if status is None and pnl >= TP1_PCT:
                     partial_tp(7, "TP1")
                     status = 'FIRST_TP'
@@ -471,7 +517,7 @@ def main_loop():
                     print(f"  → Anti-reentry: blocking LONG signals "
                           f"until SHORT signal appears.")
 
-            # ═══════════════ SHORT ENTRY ═══════════════
+            # �═══════════════ SHORT ENTRY �═══════════════
             if position != 'SHORT' and new_short_transition:
                 if last_closed_side == 'SHORT':
                     print(f"  → Signal SHORT ignored: last closed was SHORT, "
@@ -483,10 +529,10 @@ def main_loop():
                     status           = None
                     breakeven_active = False
                     entry_price      = get_entry_price()
-                    last_closed_side = None   # reset: we entered the opposite side
+                    last_closed_side = None
                     send_telegram_alert(df_1h, df_4h)
 
-            # ═══════════════ SHORT TP LADDER ═══════════════
+            # ═══════════════ SHORT TP LADDER �═══════════════
             elif position == 'SHORT':
                 if status is None and pnl >= TP1_PCT:
                     partial_tp(7, "TP1")
@@ -523,9 +569,10 @@ def main_loop():
                   f"ST: {'GREEN' if st_green else 'RED'}  |  "
                   f"MACD line: {df_4h['macd_line'].iloc[-1]:.5f}  |  "
                   f"MACD sig: {df_4h['macd_signal'].iloc[-1]:.5f}  |  "
-                  f"MACD bull: {macd_bull}")
+                  f"MACD raw: {macd_bull}  conf_bull: {macd_bull_confirmed}  conf_bear: {macd_bear_confirmed}")
             print(f"Composite: LONG={long_signal} SHORT={short_signal}  |  "
                   f"New: LONG={new_long_transition} SHORT={new_short_transition}")
+            print(f"MACD cross fresh: UP={macd_cross_up} DOWN={macd_cross_down}")
             print(f"Blocked side (anti-reentry): {last_closed_side}")
 
             time.sleep(5)
@@ -540,6 +587,7 @@ def main_loop():
 
 if __name__ == "__main__":
     try:
+
         print("Testing connection...")
         balance = session.get_wallet_balance(accountType="UNIFIED")
         print("Balance check successful!")

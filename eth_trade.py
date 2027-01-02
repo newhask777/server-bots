@@ -5,8 +5,6 @@ from datetime import datetime
 import numpy as np
 import telebot
 
-# type V2 RAW
-
 
 # ========== Bybit API tokens ==========
 API_KEY = '4du8yGi9iQTDgWmaag'
@@ -268,8 +266,31 @@ def add_macd(df: pd.DataFrame,
 
 
 def macd_is_bullish(df: pd.DataFrame) -> bool:
-    """MACD line > signal line → bullish (LONG bias)."""
+    """MACD line > signal line → bullish (LONG bias) — on the current (forming) bar."""
     return df['macd_line'].iloc[-1] > df['macd_signal'].iloc[-1]
+
+
+def macd_cross_confirmed(df: pd.DataFrame) -> tuple[bool, bool]:
+    """
+    Check that MACD crossover is confirmed on the LAST CLOSED BAR (iloc[-2]),
+    not just on the current forming bar (iloc[-1]).
+
+    Returns (bullish_confirmed, bearish_confirmed):
+      - bullish_confirmed: MACD line > MACD signal on the last closed bar (iloc[-2])
+      - bearish_confirmed: MACD line < MACD signal on the last closed bar (iloc[-2])
+
+    This prevents false entry on restart: the MACD crossover must have
+    happened at least one fully closed 4H candle ago.
+    """
+    if df is None or len(df) < 3:
+        return False, False
+    macd_l = df['macd_line'].iloc[-2]
+    macd_s = df['macd_signal'].iloc[-2]
+    if pd.isna(macd_l) or pd.isna(macd_s):
+        return False, False
+    bullish  = bool(macd_l > macd_s)
+    bearish  = bool(macd_l < macd_s)
+    return bullish, bearish
 
 
 # ╔═══════════════════════════════════════════════════════════╗
@@ -339,13 +360,20 @@ def main_loop():
             st_green = supertrend_is_green(df_4h)
 
             df_4h = add_macd(df_4h)
-            macd_bull = macd_is_bullish(df_4h)  # MACD line > signal line
+            macd_bull = macd_is_bullish(df_4h)  # MACD line > signal line on current bar
+
+            # ── v3: MACD confirmed on CLOSED bar (iloc[-2]) ──
+            macd_bull_closed, macd_bear_closed = macd_cross_confirmed(df_4h)
 
             # ── Composite signal ──
             # LONG:  1H EMA trend up  +  4H SuperTrend GREEN  +  4H MACD bullish
+            #         AND MACD must be confirmed on the last CLOSED 4H bar (iloc[-2])
             # SHORT: 1H EMA trend down + 4H SuperTrend RED    +  4H MACD bearish
-            long_signal  =     ema_up and     st_green and     macd_bull
-            short_signal = not ema_up and not st_green and not macd_bull
+            #         AND MACD must be confirmed on the last CLOSED 4H bar (iloc[-2])
+            long_signal  = (ema_up and st_green and macd_bull
+                            and macd_bull_closed)
+            short_signal = (not ema_up and not st_green and not macd_bull
+                            and macd_bear_closed)
 
             # ── Detect new signal transition ──
             if first_iteration:
@@ -354,7 +382,10 @@ def main_loop():
                 new_long_transition  = False
                 new_short_transition = False
                 print(f"Startup sync: LONG={long_signal} SHORT={short_signal}. "
-                      f"(1H EMA up={ema_up}, 4H ST green={st_green}, 4H MACD bull={macd_bull})")
+                      f"(1H EMA up={ema_up}, 4H ST green={st_green}, "
+                      f"4H MACD bull={macd_bull}, "
+                      f"MACD bull closed={macd_bull_closed}, "
+                      f"MACD bear closed={macd_bear_closed})")
                 first_iteration = False
             else:
                 new_long_transition  = long_signal  and not prev_long_signal
@@ -436,6 +467,7 @@ def main_loop():
                   f"MACD line: {df_4h['macd_line'].iloc[-1]:.5f}  |  "
                   f"MACD sig: {df_4h['macd_signal'].iloc[-1]:.5f}  |  "
                   f"MACD bull: {macd_bull}")
+            print(f"MACD closed: bull={macd_bull_closed} bear={macd_bear_closed}")
             print(f"Composite: LONG={long_signal} SHORT={short_signal}  |  "
                   f"New: LONG={new_long_transition} SHORT={new_short_transition}")
             print(f"Blocked side (anti-reentry): {last_closed_side}")
@@ -453,10 +485,11 @@ def main_loop():
 if __name__ == "__main__":
     try:
         print("=" * 60)
-        print("  STRATEGY v2 — Optimized Parameters")
+        print("  STRATEGY v3 — MACD Closed-Bar Confirmation")
         print(f"  TP=+{take_profit_pct}%  |  SL={stop_loss_pct}%")
         print(f"  EMA {ema_fast}/{ema_slow}  |  ST ({st_lookback},{st_multiplier})")
         print(f"  MACD ({macd_fast},{macd_slow},{macd_signal})")
+        print("  MACD entry: requires crossover confirmed ≥1 closed 4H bar")
         print("=" * 60)
         print("Testing connection...")
         balance = session.get_wallet_balance(accountType="UNIFIED")
